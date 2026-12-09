@@ -190,8 +190,7 @@ async fn listed_sessions_carry_the_sidecar_title_through_the_wire() {
     tasks
         .start(json!(1), "1".to_string(), &json!({}), writer.clone())
         .await;
-    let response: Value =
-        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let response: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     let sessions = response["result"]["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);
     // Pages are sorted by creation time, which the fixture wrote as 0,1.
