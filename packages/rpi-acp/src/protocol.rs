@@ -1361,7 +1361,19 @@ where
                                 Ok(stop_reason) => {
                                     writer
                                         .respond(&task_id, json!({"stopReason": stop_reason}))
-                                        .await
+                                        .await;
+                                    // The first-prompt anchor may have named the
+                                    // session; tell the client after the response,
+                                    // like available_commands_update.
+                                    if let Some(title) = task_session.take_pending_title() {
+                                        writer
+                                            .notify(
+                                                "session/update",
+                                                json!({"sessionId": task_session_id,
+                                                       "update": {"sessionUpdate":"session_info_update", "title": title}}),
+                                            )
+                                            .await;
+                                    }
                                 }
                                 Err(error) => {
                                     diagln!(

@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 #[cfg(test)]
 use tokio::io::AsyncWrite;
 #[cfg(test)]
@@ -88,6 +88,11 @@ pub struct Session {
     context_presentation: tokio::sync::Mutex<crate::protocol::context_usage::Presentation>,
     configuration:
         tokio::sync::OnceCell<Option<Arc<rpi_extcore::configuration::ConfigurationRuntime>>>,
+    /// Set once the first-prompt title anchor has fired for this ACP session.
+    title_recorded: AtomicBool,
+    /// Title recorded by the anchor, sent to the client after the prompt
+    /// response and cleared by `take_pending_title`.
+    pending_title: StdMutex<Option<String>>,
     #[cfg(test)]
     events: Option<rpi_extcore::host::TestEvents>,
 }
@@ -133,6 +138,8 @@ impl Session {
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            title_recorded: AtomicBool::new(false),
+            pending_title: StdMutex::new(None),
             #[cfg(test)]
             events: None,
         }))
@@ -276,6 +283,38 @@ impl Session {
         self.rpc.abort_run().await
     }
 
+    /// At the first-prompt anchor, name the session from its own first
+    /// meaningful prompt. Naming never blocks or fails a prompt: the sidecar
+    /// write is best-effort metadata (like tool-timings) and a `/compact`
+    /// instruction is not a subject. The client learns the title from a
+    /// `session_info_update` sent after the prompt response, like
+    /// `available_commands_update` after a lifecycle response.
+    fn note_first_prompt_title(self: &Arc<Self>, acp_session_id: &str, blocks: &[ContentBlock]) {
+        if compact_instructions(blocks).is_some()
+            || self.title_recorded.swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        let title = rpi_extcore::naming::fallback_title(&prompt_text(blocks));
+        if title.is_empty() {
+            return;
+        }
+        crate::history::store_title(acp_session_id, &title);
+        *self
+            .pending_title
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(title.to_owned());
+    }
+
+    /// Take the title recorded at the first-prompt anchor, if the client has
+    /// not been told yet. `None` leaves nothing to send.
+    pub(crate) fn take_pending_title(&self) -> Option<String> {
+        self.pending_title
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
     /// Run one prompt turn to completion, streaming `session/update`
     /// notifications to the client. Returns the ACP `stopReason` or a run error.
     pub async fn prompt(
@@ -298,6 +337,7 @@ impl Session {
         if cancellation.as_ref().is_some_and(|cancel| *cancel.borrow()) {
             return Ok("cancelled");
         }
+        self.note_first_prompt_title(acp_session_id, blocks);
         let mut run = match compact_instructions(blocks) {
             Some(instructions) => self.rpc.begin_compaction(instructions).await?,
             None => match prompt_content(blocks)? {
@@ -1218,6 +1258,8 @@ mod tests {
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            title_recorded: std::sync::atomic::AtomicBool::new(false),
+            pending_title: std::sync::Mutex::new(None),
             events: Some(events),
         });
         (session, commands)
@@ -1657,6 +1699,48 @@ mod tests {
         }
         prompt.await.unwrap();
         assert_eq!(text, "前半段🌊，后半段。");
+    }
+
+    #[tokio::test]
+    async fn first_prompt_records_title_and_takes_it_once() {
+        let root = std::env::temp_dir().join(format!("acp-title-anchor-{}", uuid::Uuid::new_v4()));
+        std::env::set_var("RPI_ACP_SESSION_DIR", &root);
+        let acp_id = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(root.join(&acp_id)).unwrap();
+        let stored_path = root.join(&acp_id).join("name.json");
+        let (session, _commands) = test_session();
+        let text = [ContentBlock::Text {
+            text: "Fix the parser regression".into(),
+        }];
+        session.note_first_prompt_title(&acp_id, &text);
+        // The sidecar was written at the anchor, ready for session/list.
+        let stored = std::fs::read_to_string(&stored_path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+            json!({"title": "Fix the parser regression"})
+        );
+        // The client learns the title exactly once, after the response.
+        assert_eq!(
+            session.take_pending_title().as_deref(),
+            Some("Fix the parser regression")
+        );
+        assert_eq!(session.take_pending_title(), None);
+
+        // A `/compact` instruction is not a subject and names nothing.
+        session.title_recorded.store(false, Ordering::Relaxed);
+        let compact = [ContentBlock::Text {
+            text: "/compact keep the plan".into(),
+        }];
+        session.note_first_prompt_title(&acp_id, &compact);
+        assert_eq!(session.take_pending_title(), None);
+
+        // A blank prompt is no subject either.
+        session.title_recorded.store(false, Ordering::Relaxed);
+        let blank = [ContentBlock::Text { text: "   ".into() }];
+        session.note_first_prompt_title(&acp_id, &blank);
+        assert_eq!(session.take_pending_title(), None);
+        std::env::remove_var("RPI_ACP_SESSION_DIR");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

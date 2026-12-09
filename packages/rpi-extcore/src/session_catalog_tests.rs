@@ -658,3 +658,59 @@ async fn session_catalog_junction_negatives() {
         fs::remove_dir(target).unwrap();
     }
 }
+
+fn write_title(f: &Fixture, id: &str, body: &[u8]) {
+    let dir = f.root.join("sessions").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("name.json"), body).unwrap();
+}
+
+#[tokio::test]
+async fn session_catalog_reads_title_sidecar_when_present() {
+    let f = Fixture::new();
+    let named = id();
+    let blank = id();
+    f.write(&named, 100);
+    write_title(&f, &named, br#"{"title":"  Fix the parser  "}"#);
+    f.write(&blank, 200);
+    write_title(&f, &blank, b"\nnot json at all\n");
+    let c = f.catalog(CatalogLimits::default());
+    let mut sessions = all(&c, 50).await;
+    sessions.sort_by_key(|s| s.created_at_ms);
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0].title.as_deref(), Some("Fix the parser"));
+    assert_eq!(sessions[1].title, None);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_catalog_title_sidecar_failures_are_no_title() {
+    let f = Fixture::new();
+    let over = id();
+    let null_title = id();
+    let absent_dir_body = id();
+    f.write(&over, 10);
+    write_title(&f, &over, &[b'x'; 5000]);
+    f.write(&null_title, 20);
+    write_title(&f, &null_title, br#"{"title":null}"#);
+    f.write(&absent_dir_body, 30);
+    write_title(&f, &absent_dir_body, br#"{"title":42}"#);
+    let c = f.catalog(CatalogLimits::default());
+    for session in all(&c, 50).await {
+        assert_eq!(session.title, None, "{}", session.id);
+    }
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_catalog_absent_sidecar_is_no_title_and_lists_otherwise() {
+    let f = Fixture::new();
+    let sid = id();
+    f.write(&sid, 0);
+    let c = f.catalog(CatalogLimits::default());
+    let sessions = all(&c, 50).await;
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].title, None);
+    assert_eq!(sessions[0].id, sid);
+    c.shutdown().await;
+}

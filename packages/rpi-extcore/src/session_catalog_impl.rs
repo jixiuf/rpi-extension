@@ -200,6 +200,28 @@ fn valid_path(path: &Path) -> Result<(), CatalogError> {
     }
     Ok(())
 }
+/// Supplemental display title, written by adapters next to the transcript.
+/// One bounded JSON object: `{"title":"…"}`. At most this many bytes are read.
+const TITLE_SIDECAR_BYTES: u64 = 4096;
+const TITLE_SIDECAR_NAME: &str = "name.json";
+
+/// Read the session's supplemental title sidecar. Any failure — a missing
+/// file, a non-object, a non-string or over-long title — is no title. The
+/// transcript remains the source of truth; this never affects page success.
+fn read_title(session_directory: &Path) -> Option<String> {
+    let bytes = fs::read(session_directory.join(TITLE_SIDECAR_NAME)).ok()?;
+    if bytes.len() > TITLE_SIDECAR_BYTES as usize {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let title = value.get("title")?.as_str()?;
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 fn io_error(e: std::io::Error) -> CatalogError {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
         CatalogError::AccessDenied
@@ -589,10 +611,20 @@ fn scan_step(
                 if !g.ids.insert(summary.id.clone()) {
                     return Err(CatalogError::Conflict);
                 }
+                // Supplemental title, best-effort: an absent or malformed
+                // sidecar is no title and never affects the page. The read is
+                // one small stat+open of an adapter-written file.
+                let summary = SessionSummary {
+                    title: read_title(&scan.canonical_root.join(&summary.id)),
+                    ..summary
+                };
                 g.bytes = g
                     .bytes
                     .checked_add(
-                        summary.cwd.as_os_str().len().saturating_mul(4) + summary.id.len() + 256,
+                        summary.cwd.as_os_str().len().saturating_mul(4)
+                            + summary.id.len()
+                            + summary.title.as_ref().map_or(0, |t| t.len())
+                            + 256,
                     )
                     .ok_or(CatalogError::LimitExceeded)?;
                 if g.bytes > inner.limits.summary_bytes {
@@ -791,6 +823,8 @@ fn parse_header(
             cwd: path,
             created_at_ms: ms,
             modified_at_ms: p.modified,
+            // Filled by the discovery step, which knows the session directory.
+            title: None,
         },
         selected,
     ))

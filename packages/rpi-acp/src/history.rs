@@ -78,6 +78,28 @@ pub(crate) fn validate_restored_workspace(
     Ok(())
 }
 
+/// Supplemental display title for `session/list`, stored as `name.json`
+/// next to the transcript in the session directory. The native transcript
+/// stays the only conversation record; this is metadata like tool-timings.
+/// A title is written once, at the first-prompt anchor, and never blocks a
+/// prompt: every failure here is silent, leaving the session untitled.
+pub(crate) fn store_title(id: &str, title: &str) {
+    let Ok(directory) = session_directory(id) else {
+        return;
+    };
+    let Ok(body) = serde_json::to_vec(&json!({"title": title.trim()})) else {
+        return;
+    };
+    if body.len() > 4096 {
+        return;
+    }
+    let temp = directory.join(".name.json.tmp");
+    if std::fs::write(&temp, &body).is_ok() {
+        let _ = std::fs::rename(&temp, directory.join("name.json"));
+    }
+    let _ = std::fs::remove_file(&temp);
+}
+
 #[cfg(test)]
 pub(crate) static FAIL_REPLAY_EMIT_FOR: std::sync::Mutex<Option<String>> =
     std::sync::Mutex::new(None);

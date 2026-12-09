@@ -548,3 +548,109 @@ async fn disconnect_drains_a_slow_reader_while_writes_keep_progressing() {
     wrote.unwrap();
     assert!(start.elapsed() > OUTPUT_DRAIN_GRACE);
 }
+
+/// The first-prompt anchor names the session; the dispatcher sends the
+/// `session_info_update` after the prompt response, and only once.
+#[tokio::test]
+async fn dispatcher_sends_first_prompt_title_after_the_prompt_response() {
+    let (out, peer) = tokio::io::duplex(65536);
+    let writer = Arc::new(Writer::with_output(out));
+    let mut lines = BufReader::new(peer).lines();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sessions = Arc::new(Mutex::new(HashMap::new()));
+    let (stop_tx, stop) = watch::channel(false);
+    let root = std::env::temp_dir().join(format!("acp-dispatch-title-{}", uuid::Uuid::new_v4()));
+    std::env::set_var("RPI_ACP_SESSION_DIR", &root);
+    let server = run_connection_with_test_opener(
+        stop,
+        || poll(&mut rx),
+        None,
+        writer.clone(),
+        Err("unused".into()),
+        sessions.clone(),
+        |id, _cwd| async move {
+            let (native_out, native_peer) = tokio::io::duplex(65536);
+            let (host, events) = HostSession::test_connection_with_ready(
+                native_out,
+                64,
+                json!({"type":"ready","protocol":"rpi","supportedCommands":["get_state","prompt"]}),
+            );
+            let worker = tokio::spawn(async move {
+                let mut commands = BufReader::new(native_peer).lines();
+                while let Some(line) = commands.next_line().await.unwrap() {
+                    let command: Value = serde_json::from_str(&line).unwrap();
+                    let kind = command["type"].as_str().unwrap();
+                    let data = match kind {
+                        "get_state" => json!({"sessionId":"native","leafId":"leaf"}),
+                        "prompt" => json!({"accepted":true,"runId":"run"}),
+                        _ => {
+                            let _ = events.send(json!({"type":"response","id":command["id"],
+                                "success":false,"error":"unsupported fixture command"}));
+                            continue;
+                        }
+                    };
+                    let _ = events.send(json!({"type":"response","id":command["id"],
+                        "success":true,"data":data}));
+                    if kind == "prompt" {
+                        let _ = events.send(
+                            json!({"type":"agent_settled","runId":"run","outcome":"completed"}),
+                        );
+                    }
+                }
+            });
+            let session = Session::attach_for_test(host).await?;
+            let mut state = session.state().await?;
+            if let Some(object) = state.as_object_mut() {
+                object.insert("sessionId".into(), json!(id));
+            }
+            Ok((session, state))
+        },
+    );
+    let scenario = async {
+        let cwd = std::env::current_dir().unwrap();
+        tx.send(request(1, "session/new", json!({"cwd":cwd})))
+            .unwrap();
+        let opened = frame(&mut lines).await;
+        let id = opened["result"]["sessionId"].as_str().unwrap().to_owned();
+        tx.send(request(
+            2,
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"Fix the parser regression"}]}),
+        ))
+        .unwrap();
+        // The response precedes the title notification.
+        let response = until_id(&mut lines, 2).await;
+        assert_eq!(response["result"]["stopReason"], "end_turn");
+        let title = frame(&mut lines).await;
+        assert_eq!(title["method"], "session/update");
+        assert_eq!(title["params"]["sessionId"], id);
+        assert_eq!(
+            title["params"]["update"]["sessionUpdate"],
+            "session_info_update"
+        );
+        assert_eq!(
+            title["params"]["update"]["title"],
+            "Fix the parser regression"
+        );
+        // A second prompt names nothing further.
+        tx.send(request(
+            3,
+            "session/prompt",
+            json!({"sessionId":id,"prompt":[{"type":"text","text":"Second"}]}),
+        ))
+        .unwrap();
+        let response = until_id(&mut lines, 3).await;
+        assert_eq!(response["result"]["stopReason"], "end_turn");
+        // EOF cleans up; the loop exits without another notification.
+        drop(tx);
+    };
+    let (exit, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server, scenario)
+    })
+    .await
+    .unwrap();
+    assert_eq!(exit, 0);
+    assert!(sessions.lock().await.is_empty());
+    std::env::remove_var("RPI_ACP_SESSION_DIR");
+    let _ = std::fs::remove_dir_all(root);
+}

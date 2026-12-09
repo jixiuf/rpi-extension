@@ -119,7 +119,7 @@ pub struct CatalogQuery {
     pub cursor: Option<String>,
     pub limit: usize,
 }
-/// Header identity and recorded workspace, with no title or message content.
+/// Header identity, recorded workspace, and the optional supplemental title.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: String,
@@ -128,6 +128,10 @@ pub struct SessionSummary {
     pub created_at_ms: i64,
     /// Observed transcript filesystem mtime, not last user/model activity.
     pub modified_at_ms: Option<i64>,
+    /// Supplemental display title from the session's `name.json` sidecar.
+    /// The native transcript stays the only conversation record; a missing,
+    /// malformed or unreadable sidecar is simply no title, never an error.
+    pub title: Option<String>,
 }
 /// Empty sessions with a cursor can mean scan-in-progress, never completion.
 /// Scan cursors are single-use; frozen page cursors are retryable/idempotent.
