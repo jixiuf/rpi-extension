@@ -100,6 +100,8 @@ async fn compact_shares_prompt_stream_and_holds_lease_through_cancel() {
         context_presentation: tokio::sync::Mutex::default(),
         file_io: tokio::sync::OnceCell::new(),
         configuration: tokio::sync::OnceCell::new(),
+            id: "test-session".to_owned(),
+            pump: tokio::sync::OnceCell::new(),
         events: Some(events),
     });
     assert!(session.compact_available());

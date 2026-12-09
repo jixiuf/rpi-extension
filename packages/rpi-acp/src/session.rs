@@ -88,6 +88,14 @@ pub struct Session {
     context_presentation: tokio::sync::Mutex<crate::protocol::context_usage::Presentation>,
     configuration:
         tokio::sync::OnceCell<Option<Arc<rpi_extcore::configuration::ConfigurationRuntime>>>,
+    /// Standing pump that forwards foreign main-lane runs (mesh/WeChat
+    /// injections, durable workflows) to the client. Started by
+    /// [`Self::start_external_run_pump`] once the session's writer is known;
+    /// an unstarted pump means the session forwards nothing outside prompts.
+    pump: tokio::sync::OnceCell<crate::external_run_pump::ExternalRunPump>,
+    /// The ACP session id this Session was opened under; used for pump
+    /// diagnostics and the `sessionId` field on forwarded updates.
+    id: String,
     #[cfg(test)]
     events: Option<rpi_extcore::host::TestEvents>,
 }
@@ -112,7 +120,7 @@ impl Session {
         let rpc = HostSession::spawn_options(SessionOptions {
             executable: resolve_rpi_executable(),
             project: cwd,
-            session_id: id,
+            session_id: id.clone(),
             session_dir: Some(directory.clone()),
             saved_session: saved.map(Path::to_path_buf),
             fork_source: None,
@@ -124,23 +132,87 @@ impl Session {
             resources: None,
         })
         .await?;
-        Self::attach(rpc).await
+        Self::attach(rpc, id).await
     }
 
-    async fn attach(rpc: Arc<HostSession>) -> Result<Arc<Self>, String> {
+    async fn attach(rpc: Arc<HostSession>, id: String) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             rpc,
+            id,
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            pump: tokio::sync::OnceCell::new(),
             #[cfg(test)]
             events: None,
         }))
     }
 
+    /// Start the standing external-run pump for this session on WRITER.
+    /// Idempotent: the first client that opens the session owns the pump;
+    /// a second open reuses it (both writers are the same connection in
+    /// practice, and ACP allows one client per host process).
+    pub(crate) fn start_external_run_pump(self: &Arc<Self>, writer: Arc<Writer>) {
+        // A plain set (not get_or_init): the pump spawns its own task, and
+        // the OnceCell only deduplicates the subscription. The saved-transcript
+        // root is resolved ONCE here: the recovery read must not depend on the
+        // process environment at run-settlement time.
+        let rpc = Arc::clone(&self.rpc);
+        let saved_root = crate::history::session_directory(&self.id).ok();
+        let _ = self
+            .pump
+            .set(crate::external_run_pump::ExternalRunPump::spawn(
+                self.id.clone(),
+                writer,
+                self.rpc.subscribe_raw(),
+                external_run_updates,
+                {
+                    let rpc = Arc::clone(&rpc);
+                    Arc::new(move || {
+                        let rpc = Arc::clone(&rpc);
+                        Box::pin(async move {
+                            let state = tokio::time::timeout(
+                                std::time::Duration::from_millis(500),
+                                rpc.state_unlocked(),
+                            )
+                            .await
+                            .ok()?
+                            .ok()?;
+                            state["leafId"].as_str().map(str::to_owned)
+                        })
+                            as std::pin::Pin<
+                                Box<dyn std::future::Future<Output = Option<String>> + Send>,
+                            >
+                    })
+                        as Arc<
+                            dyn Fn() -> std::pin::Pin<
+                                    Box<dyn std::future::Future<Output = Option<String>> + Send>,
+                                > + Send
+                                + Sync,
+                        >
+                },
+                saved_root,
+            ));
+    }
+
+    /// Stop the pump (session shutdown). Harmless when never started.
+    pub(crate) fn stop_external_run_pump(&self) {
+        if let Some(pump) = self.pump.get() {
+            pump.stop();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn attach_for_test(rpc: Arc<HostSession>) -> Result<Arc<Self>, String> {
-        Self::attach(rpc).await
+        Self::attach(rpc, "test-session".to_owned()).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn attach_for_test_id(
+        rpc: Arc<HostSession>,
+        id: String,
+    ) -> Result<Arc<Self>, String> {
+        Self::attach(rpc, id).await
     }
 
     pub(crate) async fn tool_program_children(
@@ -515,6 +587,7 @@ impl Session {
 
     /// Kill the child (session/close, process shutdown).
     pub async fn kill(&self) {
+        self.stop_external_run_pump();
         self.rpc.terminate().await;
         if let Some(Some(runtime)) = self.configuration.get() {
             runtime.shutdown().await;
@@ -564,6 +637,33 @@ fn text_update(delta: Value) -> Value {
         update["messageId"] = json!(id);
     }
     update
+}
+
+/// Test surface for the external-run pump: same translators as production.
+#[cfg(test)]
+pub(crate) fn external_run_updates_for_test() -> impl Fn(&Value) -> Vec<Value> {
+    external_run_updates
+}
+
+/// Translate one raw child event into the ACP updates the external-run pump
+/// forwards: tool calls and derived plan/todo updates. The injected user
+/// text is emitted by the pump itself; assistant deltas come from the
+/// tracker's projection.
+fn external_run_updates(event: &Value) -> Vec<Value> {
+    let mut updates = Vec::new();
+    if !matches!(
+        event["type"].as_str(),
+        Some("message_start" | "message_update" | "message_end")
+    ) {
+        updates.extend(translate_event(event));
+    }
+    if let Some(plan) = translate_plan_event(event) {
+        updates.push(plan);
+    }
+    if let Some(plan) = translate_todo_event(event) {
+        updates.push(plan);
+    }
+    updates
 }
 
 #[cfg(test)]
@@ -1218,6 +1318,8 @@ mod tests {
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            id: "test-session".to_owned(),
+            pump: tokio::sync::OnceCell::new(),
             events: Some(events),
         });
         (session, commands)

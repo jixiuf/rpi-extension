@@ -791,6 +791,7 @@ async fn stop_live_session(
         wait_prompt_task(task).await;
     }
     if let Some(session) = sessions.lock().await.remove(session_id) {
+        session.stop_external_run_pump();
         session.kill().await;
         true
     } else {
@@ -1510,6 +1511,10 @@ where
                                 writer
                                     .respond_session(&id, result, session_id, compact_available)
                                     .await;
+                                // The standing pump forwards main-lane runs the
+                                // client did not start (mesh/WeChat injections,
+                                // durable workflows) as session/update frames.
+                                session.start_external_run_pump(writer.clone());
                                 session
                                     .initial_context_usage(&writer, session_id, &state)
                                     .await;

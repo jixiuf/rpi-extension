@@ -11,6 +11,8 @@ async fn compact_reuses_dialog_and_tool_updates_then_settles() {
         context_presentation: tokio::sync::Mutex::default(),
         file_io: tokio::sync::OnceCell::new(),
         configuration: tokio::sync::OnceCell::new(),
+            id: "test-session".to_owned(),
+            pump: tokio::sync::OnceCell::new(),
         events: Some(events),
     });
     let (output, peer) = tokio::io::duplex(8192);
@@ -72,6 +74,8 @@ async fn compact_stream_lag_and_host_closure_are_errors() {
             context_presentation: tokio::sync::Mutex::default(),
             file_io: tokio::sync::OnceCell::new(),
             configuration: tokio::sync::OnceCell::new(),
+            id: "test-session".to_owned(),
+            pump: tokio::sync::OnceCell::new(),
             events: Some(events),
         });
         let task = tokio::spawn({
