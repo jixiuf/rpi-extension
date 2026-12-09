@@ -558,9 +558,11 @@ async fn dispatcher_sends_first_prompt_title_after_the_prompt_response() {
     let mut lines = BufReader::new(peer).lines();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let sessions = Arc::new(Mutex::new(HashMap::new()));
-    let (stop_tx, stop) = watch::channel(false);
+    let (_stop_tx, stop) = watch::channel(false);
     let root = std::env::temp_dir().join(format!("acp-dispatch-title-{}", uuid::Uuid::new_v4()));
     std::env::set_var("RPI_ACP_SESSION_DIR", &root);
+    let fixture_worker = Arc::new(StdMutex::new(None));
+    let fixture_handle = Arc::clone(&fixture_worker);
     let server = run_connection_with_test_opener(
         stop,
         || poll(&mut rx),
@@ -568,42 +570,46 @@ async fn dispatcher_sends_first_prompt_title_after_the_prompt_response() {
         writer.clone(),
         Err("unused".into()),
         sessions.clone(),
-        |id, _cwd| async move {
-            let (native_out, native_peer) = tokio::io::duplex(65536);
-            let (host, events) = HostSession::test_connection_with_ready(
-                native_out,
-                64,
-                json!({"type":"ready","protocol":"rpi","supportedCommands":["get_state","prompt"]}),
-            );
-            let worker = tokio::spawn(async move {
-                let mut commands = BufReader::new(native_peer).lines();
-                while let Some(line) = commands.next_line().await.unwrap() {
-                    let command: Value = serde_json::from_str(&line).unwrap();
-                    let kind = command["type"].as_str().unwrap();
-                    let data = match kind {
-                        "get_state" => json!({"sessionId":"native","leafId":"leaf"}),
-                        "prompt" => json!({"accepted":true,"runId":"run"}),
-                        _ => {
-                            let _ = events.send(json!({"type":"response","id":command["id"],
+        move |id, _cwd| {
+            let fixture_handle = Arc::clone(&fixture_handle);
+            async move {
+                let (native_out, native_peer) = tokio::io::duplex(65536);
+                let (host, events) = HostSession::test_connection_with_ready(
+                    native_out,
+                    64,
+                    json!({"type":"ready","protocol":"rpi","supportedCommands":["get_state","prompt"]}),
+                );
+                let worker = tokio::spawn(async move {
+                    let mut commands = BufReader::new(native_peer).lines();
+                    while let Some(line) = commands.next_line().await.unwrap() {
+                        let command: Value = serde_json::from_str(&line).unwrap();
+                        let kind = command["type"].as_str().unwrap();
+                        let data = match kind {
+                            "get_state" => json!({"sessionId":"native","leafId":"leaf"}),
+                            "prompt" => json!({"accepted":true,"runId":"run"}),
+                            _ => {
+                                let _ = events.send(json!({"type":"response","id":command["id"],
                                 "success":false,"error":"unsupported fixture command"}));
-                            continue;
-                        }
-                    };
-                    let _ = events.send(json!({"type":"response","id":command["id"],
+                                continue;
+                            }
+                        };
+                        let _ = events.send(json!({"type":"response","id":command["id"],
                         "success":true,"data":data}));
-                    if kind == "prompt" {
-                        let _ = events.send(
-                            json!({"type":"agent_settled","runId":"run","outcome":"completed"}),
-                        );
+                        if kind == "prompt" {
+                            let _ = events.send(
+                                json!({"type":"agent_settled","runId":"run","outcome":"completed"}),
+                            );
+                        }
                     }
+                });
+                *fixture_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
+                let session = Session::attach_for_test(host).await?;
+                let mut state = session.state().await?;
+                if let Some(object) = state.as_object_mut() {
+                    object.insert("sessionId".into(), json!(id));
                 }
-            });
-            let session = Session::attach_for_test(host).await?;
-            let mut state = session.state().await?;
-            if let Some(object) = state.as_object_mut() {
-                object.insert("sessionId".into(), json!(id));
+                Ok((session, state))
             }
-            Ok((session, state))
         },
     );
     let scenario = async {
@@ -651,6 +657,13 @@ async fn dispatcher_sends_first_prompt_title_after_the_prompt_response() {
     .unwrap();
     assert_eq!(exit, 0);
     assert!(sessions.lock().await.is_empty());
+    if let Some(worker) = fixture_worker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        worker.abort();
+    }
     std::env::remove_var("RPI_ACP_SESSION_DIR");
     let _ = std::fs::remove_dir_all(root);
 }
