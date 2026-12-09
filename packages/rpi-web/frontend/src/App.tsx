@@ -162,6 +162,12 @@ import { LoginScreen } from "./LoginScreen";
 import { ZoomableImage } from "./ZoomableImage";
 import { ProjectImageContext, projectImageSource } from "./projectImages";
 import { useTranscriptViewport } from "./useTranscriptViewport";
+import {
+  previewTranscriptWindow,
+  retainEarlierTranscript,
+  type EarlierTranscriptPage,
+  type TranscriptWindow,
+} from "./transcriptWindow";
 import { openSessionEventStream } from "./sessionEventStream";
 import {
   createBufferedAssistantView,
@@ -1236,13 +1242,15 @@ export default function App() {
   const rows = visiblePreview ?? liveRows;
   const streamingAssistant = useRef<string | null>(null);
   const [assistantStreamRevision, setAssistantStreamRevision] = useState(0);
-  const rowsBySession = useRef(new Map<string, Row[]>());
+  const rowsBySession = useRef(
+    new Map<string, {
+      rows: Row[];
+      window?: TranscriptWindow;
+      earlier?: EarlierTranscriptPage | null;
+    }>(),
+  );
   const rowsSessionRef = useRef(sessionId);
-  const earlierPage = useRef<{
-    rows: Row[];
-    firstId: string;
-    hasMore: boolean;
-  } | null>(null);
+  const earlierPage = useRef<EarlierTranscriptPage | null>(null);
   const [runtime, setRuntime] = useState<RuntimeState | null>(null);
   const [messageStats, setMessageStats] = useState<{
     sessionId: string;
@@ -3677,8 +3685,9 @@ export default function App() {
     dialogRequests.current.clear();
     dialogEventSeq.current = 0;
     activeDialogId.current = "";
+    const cachedTranscript = rowsBySession.current.get(sessionId);
     earlierPage.current = null;
-    setRows(sessionId ? (rowsBySession.current.get(sessionId) ?? []) : []);
+    setRows(cachedTranscript?.rows ?? []);
     setRuntime(null);
     setRuntimeSessionId(sessionId);
     setQueueItems([]);
@@ -3756,6 +3765,8 @@ export default function App() {
     let stream: ReturnType<typeof openSessionEventStream> | null = null;
     let refreshingTranscript = false;
     let bufferedEvents: MessageEvent<string>[] = [];
+    let previewWindow: TranscriptWindow | undefined;
+    let snapshotWindow = cachedTranscript?.window;
     const stopStreamReads = () => {
       bufferedEvents = [];
       setBufferedAssistant(null);
@@ -3837,6 +3848,40 @@ export default function App() {
       }
     };
 
+    const installTranscriptWindow = (
+      snapshot: Awaited<ReturnType<typeof snapshotOf>>,
+      initial = false,
+    ) => {
+      const previous = initial && previewWindow ? previewWindow : snapshotWindow;
+      const earlier = initial
+        ? (previewWindow ? null : (cachedTranscript?.earlier ?? null))
+        : earlierPage.current;
+      const retained = retainEarlierTranscript(previous, earlier, snapshot);
+      const first = retained?.firstId ?? snapshot.firstId ?? "";
+      if (earlierRequest.current && earlierRequest.current.beforeId !== first) {
+        earlierRequest.current = null;
+        continueEarlier.current = null;
+        autoEarlierCursor.current = null;
+        setLoadingEarlier(false);
+      }
+      earlierPage.current = retained;
+      snapshotWindow = {
+        firstId: snapshot.firstId,
+        messages: snapshot.messages,
+        hasMore: snapshot.hasMore,
+      };
+      const cached = rowsBySession.current.get(sessionId);
+      rowsBySession.current.set(sessionId, {
+        rows: cached?.rows ?? [],
+        window: snapshotWindow,
+        earlier: retained,
+      });
+      return prependRows(
+        retained?.rows ?? [],
+        rowsFromMessages(snapshot.messages),
+      );
+    };
+
     const replaySnapshot = (
       snapshot: Awaited<ReturnType<typeof snapshotOf>>,
       pending: MessageEvent<string>[] = [],
@@ -3890,10 +3935,7 @@ export default function App() {
         currentUser.current = null;
         streamingAssistant.current = null;
         setAssistantStreamRevision((revision) => revision + 1);
-        const restored = prependRows(
-          earlierPage.current?.rows ?? [],
-          rowsFromMessages(snapshot.messages),
-        );
+        const restored = installTranscriptWindow(snapshot);
         setRows((previous) =>
           retainDelegationProgress(
             restoreRowsWithNotes(restored, previous),
@@ -4099,7 +4141,7 @@ export default function App() {
     )?.status;
     if (
       !desktopAttached &&
-      !rowsBySession.current.get(sessionId)?.length &&
+      !cachedTranscript?.rows.length &&
       (knownStatus === "offline" || knownStatus === "closed")
     ) {
       void api
@@ -4113,8 +4155,10 @@ export default function App() {
           )
             return;
           const restored = rowsFromMessages(preview.messages);
-          if (restored.length)
+          if (restored.length) {
+            previewWindow = previewTranscriptWindow(preview);
             setPreviewRows({ sessionId, navigation, rows: restored });
+          }
         })
         .catch(() => {
           // This read is optional, including on services without the preview route.
@@ -4175,10 +4219,8 @@ export default function App() {
           previewRequest.abort();
           setPreviewRows(null);
           traceSnapshot(snapshot, "initial");
-          setRows((previous) => {
-            const restored = rowsFromMessages(snapshot.messages);
-            return restoreRowsWithNotes(restored, previous);
-          });
+          const restored = installTranscriptWindow(snapshot, true);
+          setRows((previous) => restoreRowsWithNotes(restored, previous));
           setLeafId(snapshot.leafId ?? "");
           setInterrupted(Boolean(snapshot.pendingResume));
           setFailedRun(
@@ -4189,8 +4231,8 @@ export default function App() {
           const snapshotError = shortReason(snapshot.latestSettlement?.error);
           if (snapshotError) setError(snapshotError);
           setRecoveryNoticeDismissed(false);
-          setFirstId(snapshot.firstId ?? "");
-          setHasMore(Boolean(snapshot.hasMore));
+          setFirstId(earlierPage.current?.firstId ?? snapshot.firstId ?? "");
+          setHasMore(earlierPage.current?.hasMore ?? Boolean(snapshot.hasMore));
         }
         // Older snapshots lack lifecycle status. Paint their rows now, but seed
         // status before replay so a later runtime read cannot undo replay events.
@@ -4325,7 +4367,8 @@ export default function App() {
       return;
     }
     if (!sessionId) return;
-    rowsBySession.current.set(sessionId, liveRows);
+    const cached = rowsBySession.current.get(sessionId);
+    rowsBySession.current.set(sessionId, { ...cached, rows: liveRows });
     if (rowsBySession.current.size > 24) {
       const oldest = rowsBySession.current.keys().next().value;
       if (oldest && oldest !== sessionId) rowsBySession.current.delete(oldest);
@@ -5306,10 +5349,13 @@ export default function App() {
         // Capture at response time: the reader may have moved while the request ran.
         rememberTranscriptPosition();
         earlierPage.current = {
+          messages: [...page.messages, ...(earlierPage.current?.messages ?? [])],
           rows: prependRows(older, earlierPage.current?.rows ?? []),
           firstId: nextId,
           hasMore: more,
         };
+        const cached = rowsBySession.current.get(sessionId);
+        if (cached) cached.earlier = earlierPage.current;
         setRows((previous) => prependRows(older, previous));
         setFirstId(nextId);
         setHasMore(more);
@@ -6157,7 +6203,7 @@ export default function App() {
     // A preview restored from `?file=` belongs to the view that asked for it.
     setLinkedPreview(null);
     rowsSessionRef.current = id;
-    setRows(id ? (rowsBySession.current.get(id) ?? []) : []);
+    setRows(rowsBySession.current.get(id)?.rows ?? []);
     followingRef.current = true;
     setFollowing(true);
     setSessionId(id);
