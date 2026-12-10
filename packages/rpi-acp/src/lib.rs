@@ -312,6 +312,35 @@ fn start_owner(token: usize) -> i32 {
             }
         };
 
+        // SIGTERM is a graceful stop, not a kill: the host process may be
+        // terminated by a client's shutdown timeout (Emacs sends SIGTERM
+        // immediately after the EOF). The signal closes the stop watch, which
+        // retires the dispatcher and cleans up the sessions this connection
+        // created without a prompt, instead of dying with in-flight requests.
+        #[cfg(unix)]
+        let code = {
+            let mut term =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(term) => term,
+                    Err(error) => {
+                        diagln!("[rpi-acp] cannot listen for SIGTERM: {error}");
+                        let code = runtime
+                            .block_on(protocol::run_with_bypass(receiver, input, pending, bypass));
+                        host.finish(code);
+                        return;
+                    }
+                };
+            runtime.block_on(async move {
+                tokio::select! {
+                    code = protocol::run_with_bypass(receiver, input, pending, bypass) => code,
+                    _ = term.recv() => {
+                        diagln!("[rpi-acp] SIGTERM: stopping");
+                        0
+                    }
+                }
+            })
+        };
+        #[cfg(not(unix))]
         let code = runtime.block_on(protocol::run_with_bypass(receiver, input, pending, bypass));
         host.finish(code);
     });

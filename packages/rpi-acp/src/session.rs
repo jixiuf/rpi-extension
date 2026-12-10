@@ -88,6 +88,14 @@ pub struct Session {
     context_presentation: tokio::sync::Mutex<crate::protocol::context_usage::Presentation>,
     configuration:
         tokio::sync::OnceCell<Option<Arc<rpi_extcore::configuration::ConfigurationRuntime>>>,
+    /// The client sent at least one `session/prompt` for this session, so its
+    /// transcript carries the user's conversation and is never a cleanup
+    /// candidate.
+    prompted: AtomicBool,
+    /// The session came from `session/load` or `session/resume`, so it has
+    /// saved history from an earlier process even when this connection never
+    /// prompted it.
+    restored: AtomicBool,
     #[cfg(test)]
     events: Option<rpi_extcore::host::TestEvents>,
 }
@@ -133,9 +141,29 @@ impl Session {
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            prompted: AtomicBool::new(false),
+            restored: AtomicBool::new(false),
             #[cfg(test)]
             events: None,
         }))
+    }
+
+    /// Record that the client restored this session (`session/load` or
+    /// `session/resume`), so its saved history survives an idle shutdown.
+    pub(crate) fn mark_restored(&self) {
+        self.restored.store(true, Ordering::SeqCst);
+    }
+
+    /// Record that the client sent a prompt for this session.
+    pub(crate) fn mark_prompted(&self) {
+        self.prompted.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the session may be cleaned up when the connection ends: this
+    /// connection created it via `session/new`, never prompted it, and never
+    /// restored it from saved history.
+    pub(crate) fn is_unused_new(&self) -> bool {
+        !self.prompted.load(Ordering::SeqCst) && !self.restored.load(Ordering::SeqCst)
     }
 
     #[cfg(test)]
@@ -1218,6 +1246,8 @@ mod tests {
             file_io: tokio::sync::OnceCell::new(),
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
+            prompted: std::sync::atomic::AtomicBool::new(false),
+            restored: std::sync::atomic::AtomicBool::new(false),
             events: Some(events),
         });
         (session, commands)

@@ -42,6 +42,9 @@ pub(crate) mod context_usage;
 #[path = "protocol_configuration_dispatch_tests.rs"]
 mod protocol_configuration_dispatch_tests;
 #[cfg(test)]
+#[path = "protocol_shutdown_cleanup_tests.rs"]
+mod protocol_shutdown_cleanup_tests;
+#[cfg(test)]
 #[path = "protocol_configuration_tests.rs"]
 mod protocol_configuration_tests;
 #[cfg(test)]
@@ -1342,6 +1345,7 @@ where
                 let session = sessions.lock().await.get(&session_id).cloned();
                 match session {
                     Some(session) => {
+                        session.mark_prompted();
                         let task_writer = Arc::clone(&writer);
                         let writer = Arc::clone(&writer);
                         let task_session = session.clone();
@@ -1435,6 +1439,9 @@ where
                 };
                 match opened {
                     Ok((session, state, saved)) => {
+                        // Restored history belongs to the user even when this
+                        // connection never prompts it.
+                        session.mark_restored();
                         if let Err(error) = session.configure_file_io(&writer, session_id).await {
                             if !sessions.lock().await.contains_key(session_id) {
                                 session.kill().await;
@@ -1806,12 +1813,42 @@ where
     // native child. Bound the concurrent stops and join them before returning.
     const NATIVE_SHUTDOWN_WORKERS: usize = 8;
     let sessions = std::mem::take(&mut *sessions.lock().await);
+    // A session this connection created via `session/new` and the client never
+    // prompted has no transcript worth keeping: it only exists because the
+    // client opened a chat. Remove its persisted state, mirroring
+    // `session/delete`, so an idle client or a SIGTERM shutdown cannot leave
+    // empty sessions in `session/list` or on disk. Restored and prompted
+    // sessions are kept (Session::is_unused_new).
+    let unused: Vec<_> = sessions
+        .iter()
+        .filter(|(_, session)| session.is_unused_new())
+        .map(|(id, _)| id.clone())
+        .collect();
     let mut shutdowns = tokio::task::JoinSet::new();
-    for session in sessions.into_values() {
+    for (session_id, session) in sessions {
+        let unused = unused.contains(&session_id);
         if shutdowns.len() == NATIVE_SHUTDOWN_WORKERS {
             let _ = shutdowns.join_next().await;
         }
-        shutdowns.spawn(async move { session.kill().await });
+        shutdowns.spawn(async move {
+            session.kill().await;
+            if unused {
+                match crate::history::session_directory(&session_id) {
+                    Ok(directory) => {
+                        if let Err(error) = std::fs::remove_dir_all(&directory) {
+                            if error.kind() != std::io::ErrorKind::NotFound {
+                                diagln!(
+                                    "[rpi-acp] session {session_id}: cleanup after shutdown failed: {error}"
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        diagln!("[rpi-acp] session {session_id}: cleanup path error: {error}");
+                    }
+                }
+            }
+        });
     }
     while shutdowns.join_next().await.is_some() {}
     // The owned ingress sends its actual outcome, independently of queue
