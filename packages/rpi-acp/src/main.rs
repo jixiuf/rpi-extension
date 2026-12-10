@@ -171,14 +171,13 @@ async fn run_with_termination(
     input: rpi_acp::protocol::StdinLines,
     pending: Option<String>,
 ) -> i32 {
-    let mut term =
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(term) => term,
-            Err(error) => {
-                diagln!("[rpi-acp] cannot listen for SIGTERM: {error}");
-                return rpi_acp::protocol::run(stop_rx, input, pending).await;
-            }
-        };
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(term) => term,
+        Err(error) => {
+            diagln!("[rpi-acp] cannot listen for SIGTERM: {error}");
+            return rpi_acp::protocol::run(stop_rx, input, pending).await;
+        }
+    };
     let server = tokio::spawn(rpi_acp::protocol::run(stop_rx, input, pending));
     let mut server = std::pin::pin!(server);
     tokio::select! {
@@ -245,11 +244,6 @@ fn serve() {
     // cleaned up, prompted ones keep their transcripts) instead of dying with
     // the requests that are still in flight.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let code = runtime.block_on(run_with_termination(
-        stop_tx,
-        stop_rx,
-        input,
-        pending,
-    ));
+    let code = runtime.block_on(run_with_termination(stop_tx, stop_rx, input, pending));
     std::process::exit(code);
 }

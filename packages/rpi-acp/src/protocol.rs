@@ -42,9 +42,6 @@ pub(crate) mod context_usage;
 #[path = "protocol_configuration_dispatch_tests.rs"]
 mod protocol_configuration_dispatch_tests;
 #[cfg(test)]
-#[path = "protocol_shutdown_cleanup_tests.rs"]
-mod protocol_shutdown_cleanup_tests;
-#[cfg(test)]
 #[path = "protocol_configuration_tests.rs"]
 mod protocol_configuration_tests;
 #[cfg(test)]
@@ -53,6 +50,9 @@ mod protocol_context_usage_tests;
 #[cfg(test)]
 #[path = "protocol_response_progress_tests.rs"]
 mod protocol_response_progress_tests;
+#[cfg(test)]
+#[path = "protocol_shutdown_cleanup_tests.rs"]
+mod protocol_shutdown_cleanup_tests;
 #[cfg(test)]
 #[path = "protocol_tool_program_tests.rs"]
 mod protocol_tool_program_tests;

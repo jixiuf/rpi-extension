@@ -2,10 +2,10 @@
 // a module): it reuses `transport`, `poll` and the NativeFixture helpers there.
 
 use super::protocol_configuration_dispatch_tests::{poll, transport};
-use std::future::Future;
 use super::*;
-use std::time::Duration;
 use rpi_extcore::host::HostSession;
+use std::future::Future;
+use std::time::Duration;
 
 /// One native peer with the lifecycle surface `session/new` needs, keyed by a
 /// fixed UUID so `history::session_directory` resolves under the test root.
@@ -70,7 +70,10 @@ async fn dispatcher_stops_unused_new_sessions_and_removes_their_files() {
     with_session_root(&root, async {
         let fixture = ShutdownFixture::new().await;
         let id = uuid::Uuid::new_v4().to_string();
-        let sessions = Arc::new(Mutex::new(HashMap::from([(id.clone(), fixture.session.clone())])));
+        let sessions = Arc::new(Mutex::new(HashMap::from([(
+            id.clone(),
+            fixture.session.clone(),
+        )])));
         let (_client, writer, mut requests) = transport();
         let (stop_tx, stop) = watch::channel(false);
         let server = run_connection_with_sessions(
@@ -110,7 +113,10 @@ async fn dispatcher_keeps_prompted_sessions_after_shutdown() {
         let fixture = ShutdownFixture::new().await;
         let id = uuid::Uuid::new_v4().to_string();
         fixture.session.mark_prompted();
-        let sessions = Arc::new(Mutex::new(HashMap::from([(id.clone(), fixture.session.clone())])));
+        let sessions = Arc::new(Mutex::new(HashMap::from([(
+            id.clone(),
+            fixture.session.clone(),
+        )])));
         let (_client, writer, mut requests) = transport();
         let (stop_tx, stop) = watch::channel(false);
         let server = run_connection_with_sessions(
@@ -150,7 +156,10 @@ async fn dispatcher_keeps_restored_sessions_after_shutdown() {
         // `session/load`/`session/resume` mark the session before the client
         // ever prompts: saved history from an earlier process survives.
         fixture.session.mark_restored();
-        let sessions = Arc::new(Mutex::new(HashMap::from([(id.clone(), fixture.session.clone())])));
+        let sessions = Arc::new(Mutex::new(HashMap::from([(
+            id.clone(),
+            fixture.session.clone(),
+        )])));
         let (_client, writer, mut requests) = transport();
         let (stop_tx, stop) = watch::channel(false);
         let server = run_connection_with_sessions(
