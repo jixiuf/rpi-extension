@@ -5,6 +5,13 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// The session's supplemental `name.json` sidecar, read through the shared
+/// bounded catalog reader so naming and listing agree on the title format.
+pub(crate) fn read_stored_title(id: &str) -> Option<String> {
+    let directory = session_directory(id).ok()?;
+    rpi_extcore::session_catalog::read_title_sidecar(&directory)
+}
+
 pub(crate) fn session_directory(id: &str) -> Result<PathBuf, String> {
     if uuid::Uuid::parse_str(id)
         .map(|uuid| uuid.to_string())

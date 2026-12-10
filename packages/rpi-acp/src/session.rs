@@ -289,16 +289,26 @@ impl Session {
     /// instruction is not a subject. The client learns the title from a
     /// `session_info_update` sent after the prompt response, like
     /// `available_commands_update` after a lifecycle response.
+    ///
+    /// A blank or unusable prompt does not consume the one-time anchor: the
+    /// flag is set only once a title was actually produced. An already-titled
+    /// session keeps its title across reloads — the existing sidecar wins and
+    /// the anchor only learns about it.
     fn note_first_prompt_title(self: &Arc<Self>, acp_session_id: &str, blocks: &[ContentBlock]) {
-        if compact_instructions(blocks).is_some()
-            || self.title_recorded.swap(true, Ordering::Relaxed)
-        {
+        if compact_instructions(blocks).is_some() || self.title_recorded.load(Ordering::Relaxed) {
             return;
         }
         let title = rpi_extcore::naming::fallback_title(&prompt_text(blocks));
         if title.is_empty() {
             return;
         }
+        // The sidecar is authoritative once present: a reloaded session must
+        // not rename itself from a later prompt.
+        if crate::history::read_stored_title(acp_session_id).is_some() {
+            self.title_recorded.store(true, Ordering::Relaxed);
+            return;
+        }
+        self.title_recorded.store(true, Ordering::Relaxed);
         crate::history::store_title(acp_session_id, &title);
         *self
             .pending_title
@@ -1709,11 +1719,15 @@ mod tests {
         std::fs::create_dir_all(root.join(&acp_id)).unwrap();
         let stored_path = root.join(&acp_id).join("name.json");
         let (session, _commands) = test_session();
-        let text = [ContentBlock::Text {
-            text: "Fix the parser regression".into(),
-        }];
-        session.note_first_prompt_title(&acp_id, &text);
-        // The sidecar was written at the anchor, ready for session/list.
+        let prompt =
+            |text: &str| -> Vec<ContentBlock> { vec![ContentBlock::Text { text: text.into() }] };
+        // A blank first prompt does not consume the one-time anchor: the flag
+        // is set only once a title was actually produced.
+        session.note_first_prompt_title(&acp_id, &prompt("   "));
+        assert_eq!(session.take_pending_title(), None);
+        assert!(!stored_path.exists());
+        // The first meaningful prompt names the session, ready for session/list.
+        session.note_first_prompt_title(&acp_id, &prompt("Fix the parser regression"));
         let stored = std::fs::read_to_string(&stored_path).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
@@ -1727,17 +1741,45 @@ mod tests {
         assert_eq!(session.take_pending_title(), None);
 
         // A `/compact` instruction is not a subject and names nothing.
-        session.title_recorded.store(false, Ordering::Relaxed);
-        let compact = [ContentBlock::Text {
-            text: "/compact keep the plan".into(),
-        }];
-        session.note_first_prompt_title(&acp_id, &compact);
+        session.note_first_prompt_title(&acp_id, &prompt("/compact keep the plan"));
         assert_eq!(session.take_pending_title(), None);
 
-        // A blank prompt is no subject either.
-        session.title_recorded.store(false, Ordering::Relaxed);
-        let blank = [ContentBlock::Text { text: "   ".into() }];
-        session.note_first_prompt_title(&acp_id, &blank);
+        // A follow-up never renames the session.
+        session.note_first_prompt_title(&acp_id, &prompt("Later follow-up"));
+        let stored = std::fs::read_to_string(&stored_path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+            json!({"title": "Fix the parser regression"})
+        );
+        assert_eq!(session.take_pending_title(), None);
+        std::env::remove_var("RPI_ACP_SESSION_DIR");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn reloaded_session_keeps_its_recorded_title() {
+        let root = std::env::temp_dir().join(format!("acp-title-reload-{}", uuid::Uuid::new_v4()));
+        std::env::set_var("RPI_ACP_SESSION_DIR", &root);
+        let acp_id = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(root.join(&acp_id)).unwrap();
+        let stored_path = root.join(&acp_id).join("name.json");
+        std::fs::write(
+            &stored_path,
+            json!({"title": "Original first prompt"}).to_string(),
+        )
+        .unwrap();
+        // A freshly attached session, as after a reload, keeps the recorded
+        // title instead of renaming itself from the next prompt.
+        let (session, _commands) = test_session();
+        let follow_up = vec![ContentBlock::Text {
+            text: "Later follow-up".into(),
+        }];
+        session.note_first_prompt_title(&acp_id, &follow_up);
+        let stored = std::fs::read_to_string(&stored_path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+            json!({"title": "Original first prompt"})
+        );
         assert_eq!(session.take_pending_title(), None);
         std::env::remove_var("RPI_ACP_SESSION_DIR");
         let _ = std::fs::remove_dir_all(root);

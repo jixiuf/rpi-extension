@@ -666,6 +666,25 @@ fn write_title(f: &Fixture, id: &str, body: &[u8]) {
 }
 
 #[tokio::test]
+async fn session_catalog_oversized_title_sidecar_exceeds_the_scan_read_budget() {
+    let f = Fixture::new();
+    let big = id();
+    let second = id();
+    f.write(&big, 0);
+    // An oversized sidecar counts against the scan's read budget even though
+    // no title bytes are read; a tiny budget makes the next read fail.
+    write_title(&f, &big, &[b'x'; 8192]);
+    f.write(&second, 1000);
+    let limits = CatalogLimits {
+        total_read_bytes: 4096,
+        ..CatalogLimits::default()
+    };
+    let c = f.catalog(limits);
+    assert_eq!(until_error(&c).await, CatalogError::LimitExceeded);
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn session_catalog_reads_title_sidecar_when_present() {
     let f = Fixture::new();
     let named = id();

@@ -174,3 +174,8 @@ impl Drop for SessionCatalog {
 }
 #[path = "session_catalog_impl.rs"]
 mod implementation;
+
+/// Public sidecar contract shared with adapters: the bounded reader for a
+/// session's supplemental `name.json` and its byte cap. Catalog discovery and
+/// sidecar writers stay consistent through these.
+pub use implementation::{read_title_sidecar, TITLE_SIDECAR_BYTES};

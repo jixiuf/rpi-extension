@@ -202,15 +202,21 @@ fn valid_path(path: &Path) -> Result<(), CatalogError> {
 }
 /// Supplemental display title, written by adapters next to the transcript.
 /// One bounded JSON object: `{"title":"…"}`. At most this many bytes are read.
-const TITLE_SIDECAR_BYTES: u64 = 4096;
+pub const TITLE_SIDECAR_BYTES: u64 = 4096;
 const TITLE_SIDECAR_NAME: &str = "name.json";
 
 /// Read the session's supplemental title sidecar. Any failure — a missing
 /// file, a non-object, a non-string or over-long title — is no title. The
 /// transcript remains the source of truth; this never affects page success.
-fn read_title(session_directory: &Path) -> Option<String> {
-    let bytes = fs::read(session_directory.join(TITLE_SIDECAR_NAME)).ok()?;
-    if bytes.len() > TITLE_SIDECAR_BYTES as usize {
+/// The cap is enforced while reading, so a growing or oversized file is
+/// bounded regardless of its on-disk size.
+pub fn read_title_sidecar(session_directory: &Path) -> Option<String> {
+    let file = File::open(session_directory.join(TITLE_SIDECAR_NAME)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TITLE_SIDECAR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > TITLE_SIDECAR_BYTES {
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -613,11 +619,32 @@ fn scan_step(
                 }
                 // Supplemental title, best-effort: an absent or malformed
                 // sidecar is no title and never affects the page. The read is
-                // one small stat+open of an adapter-written file.
-                let summary = SessionSummary {
-                    title: read_title(&scan.canonical_root.join(&summary.id)),
-                    ..summary
+                // one small stat+open of an adapter-written file, charged to
+                // the scan's read budget before it happens.
+                let sidecar = scan
+                    .canonical_root
+                    .join(&summary.id)
+                    .join(TITLE_SIDECAR_NAME);
+                let mut title = None;
+                // Charge the sidecar's size to the scan's read budget before
+                // reading it; an oversized sidecar charges the cap.
+                let sidecar_bytes = match fs::metadata(&sidecar) {
+                    Ok(metadata) => metadata.len().min(TITLE_SIDECAR_BYTES) as usize,
+                    Err(_) => 0,
                 };
+                if sidecar_bytes > 0 {
+                    scan.reads = scan
+                        .reads
+                        .checked_add(sidecar_bytes)
+                        .ok_or(CatalogError::LimitExceeded)?;
+                    if scan.reads > inner.limits.total_read_bytes
+                        || reads.saturating_add(sidecar_bytes) >= inner.limits.step_read_bytes
+                    {
+                        return Err(CatalogError::LimitExceeded);
+                    }
+                    title = read_title_sidecar(&scan.canonical_root.join(&summary.id));
+                }
+                let summary = SessionSummary { title, ..summary };
                 g.bytes = g
                     .bytes
                     .checked_add(

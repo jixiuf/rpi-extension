@@ -1349,15 +1349,19 @@ where
                         let task_id = id.clone();
                         let (cancellation, cancelled) = watch::channel(false);
                         let handle = tokio::spawn(async move {
-                            match task_session
+                            let outcome = task_session
                                 .prompt_with_cancellation(
                                     &writer,
                                     &task_session_id,
                                     &prompt,
                                     Some(cancelled),
                                 )
-                                .await
-                            {
+                                .await;
+                            // The anchor's pending title rides this prompt's
+                            // response; a failed prompt discards it so a stale
+                            // title never announces itself after a later one.
+                            let pending = task_session.take_pending_title();
+                            match outcome {
                                 Ok(stop_reason) => {
                                     writer
                                         .respond(&task_id, json!({"stopReason": stop_reason}))
@@ -1365,7 +1369,7 @@ where
                                     // The first-prompt anchor may have named the
                                     // session; tell the client after the response,
                                     // like available_commands_update.
-                                    if let Some(title) = task_session.take_pending_title() {
+                                    if let Some(title) = pending {
                                         writer
                                             .notify(
                                                 "session/update",
