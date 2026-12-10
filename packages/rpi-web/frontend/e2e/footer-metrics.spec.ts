@@ -23,11 +23,14 @@ test("only known readouts survive, in canonical order and without duplicates", (
 test("a stored record cannot add an unknown readout or lose the canonical order", () => {
   // A record written by an older build may name a readout this build cannot
   // render; it must be dropped instead of reaching the footer as a blank span.
+  // `work` remains a canonical readout, but it is opt-in rather than part of
+  // the default row, so a record that only names it stays a valid choice.
   expect(normalizeFooterMetrics(["work", "context", "cache"])).toEqual([
     "cache",
     "context",
+    "work",
   ]);
-  expect(normalizeFooterMetrics(["work"])).toEqual([]);
+  expect(normalizeFooterMetrics(["work"])).toEqual(["work"]);
   expect(normalizeFooterMetrics(["context", "cost"])).toEqual(["context"]);
   // Non-string members are ignored rather than coerced.
   expect(normalizeFooterMetrics([1, null, "cache"])).toEqual(["cache"]);
