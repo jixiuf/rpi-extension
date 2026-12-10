@@ -546,6 +546,42 @@ async function mockHost(
   });
 }
 
+test("extension tool messages show native targets, structured results and saved details", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixtures = [
+    { name: "functions.codegraph_callers", args: { symbol: "loadSession", file: "src/App.tsx" }, target: "loadSession · src/App.tsx", icon: "search-code" },
+    { name: "office_excel_read_range", args: { range: "A1:B6" }, target: "A1:B6", icon: "file-spreadsheet" },
+    { name: "mcp__example__inventory", args: { query: "assets" }, target: "assets", icon: "plug" },
+    { name: "workflow", args: { action: "get", id: "release-review" }, target: "get · release-review", icon: "workflow" },
+    { name: "third_party_probe", args: { name: "probe" }, target: "probe", icon: "wrench" },
+  ];
+  await mockHost(page, { snapshotMessages: [
+    { role: "assistant", content: fixtures.map(({ name, args }, index) => ({ type: "toolCall", id: `extension-${index}`, name, arguments: args })) },
+    ...fixtures.map(({ name }, index) => ({
+      role: "toolResult", toolName: name, toolCallId: `extension-${index}`,
+      content: [{ type: "text", text: index ? '{"status":"ready","count":2,"data":["first","second"]}' : "Found loadSession in src/App.tsx" }],
+      details: { cursor: "next-page" },
+    })),
+  ] });
+  await page.goto(`/?session=${sessionId}`, { waitUntil: "domcontentloaded" });
+  const cards = page.locator(".transcript-row > .tool-card");
+  await expect(cards.locator(".tool-action")).toHaveText(fixtures.map((item) => item.name));
+  await expect(cards.locator(".tool-target")).toHaveText(fixtures.map((item) => item.target));
+  for (const [index, { icon }] of fixtures.entries()) {
+    await expect(cards.nth(index).locator(`summary .tool-status .lucide-${icon}`)).toHaveCount(1);
+  }
+  const office = cards.nth(1);
+  await office.locator(":scope > summary").click();
+  await expect(office.locator(".structured-tool-facts dd")).toHaveText(["ready", "2"]);
+  await office.getByText("Raw result", { exact: true }).click();
+  await expect(office.locator(".tool-result-pre")).toContainText("second");
+  await office.getByText("Result details", { exact: true }).click();
+  await expect(office.locator(".tool-arguments").filter({ hasText: "next-page" })).toBeVisible();
+  const unknown = cards.last();
+  await unknown.locator(":scope > summary").click();
+  await expect(unknown.locator(".tool-result-pre")).toContainText("second");
+});
+
 test("message search finds loaded conversation text", async ({ page }) => {
   await mockHost(page, {
     snapshotMessages: [
@@ -8442,10 +8478,11 @@ test("snapshot overlap neither duplicates committed messages nor downgrades comp
   await page.goto("/");
   await expect(page.locator(".message.assistant")).toHaveCount(1);
   await expect(page.locator(".tool-card.tool-done")).toHaveCount(1);
-  await page.locator(".tool-card summary").click();
+  await page.locator(".tool-card > summary").click();
   await expect(page.locator(".tool-card")).toContainText("const value = 1;");
   await expect(page.locator(".tool-card")).not.toContainText('"content"');
   await expect(page.locator(".read-code-path")).toHaveText("src/main.ts");
+  await expect(page.locator(".source-code-line")).toHaveAttribute("data-line", "1");
   await expect(page.locator(".read-code pre code")).toHaveClass(
     /language-typescript/,
   );
@@ -8636,7 +8673,8 @@ test("read images show outside tool details on live completion and reload", asyn
     await page.keyboard.press("Escape");
     await expect(viewer).toHaveCount(0);
     await expect(preview).toBeFocused();
-    await card.locator("summary").click();
+    await card.locator(":scope > summary").click();
+    await card.getByText("Call arguments", { exact: true }).click();
     await expect(card.locator(".tool-arguments")).toContainText("diagram.png");
     await expect(card).not.toContainText(data);
     await expect(preview).toHaveCount(1);
@@ -10330,10 +10368,8 @@ test("bash card folds a multiline command into one line and strips ANSI output",
     "text-overflow",
     "ellipsis",
   );
-  await expect(page.locator(".shell-meta")).toContainText(
-    "description=Run tests",
-  );
-  await page.locator(".shell-card summary").click();
+  await page.locator(".shell-card > summary").click();
+  await expect(page.locator(".shell-description")).toHaveText("Run tests");
   await expect(page.locator(".shell-input")).toContainText("detectOpenHandles");
   await expect(page.locator(".shell-output")).toHaveText("ok 2 passing");
   await expect(page.locator(".tool-card")).not.toContainText("\u001b");
@@ -10670,7 +10706,7 @@ test("edit tool renders a file diff and powershell renders as a terminal", async
     "rg -n",
   );
   await page.locator(".shell-card summary").click();
-  await expect(page.locator(".shell-card .shell-branch")).toHaveText("└");
+  await expect(page.locator(".shell-card .shell-branch, .shell-card .shell-prompt")).toHaveCount(0);
 });
 
 for (const mode of [
@@ -11690,6 +11726,7 @@ test("unknown tool preserves its real name and exposes full arguments and result
   await summary.focus();
   await page.keyboard.press("Enter");
   await expect(card).toHaveJSProperty("open", true);
+  await card.getByText("Call arguments", { exact: true }).click();
   const args = card.locator("pre.tool-arguments");
   await expect(args).toBeVisible();
   expect(JSON.parse((await args.textContent()) ?? "null")).toEqual({
@@ -16821,7 +16858,7 @@ test.describe("todo progress regression", () => {
           "title",
           language === "zh" ? "执行中" : "running",
         );
-        await expect(status.locator("svg.spin")).toHaveCount(1);
+        await expect(live.locator("summary .tool-row-state svg.spin")).toHaveCount(1);
         await expect(live.locator("summary .tool-summary-meta")).toHaveText(
           summaryText(language, 6, 7),
         );
@@ -16837,7 +16874,7 @@ test.describe("todo progress regression", () => {
         await expect(status.locator(".sr-only")).toHaveText(
           operationDone(language),
         );
-        await expect(status.locator("svg.spin")).toHaveCount(0);
+        await expect(live.locator("summary .tool-row-state svg.spin")).toHaveCount(0);
         await expect(
           live.locator("li.in-progress .todo-check svg.spin"),
         ).toHaveCount(1);
@@ -16858,7 +16895,7 @@ test.describe("todo progress regression", () => {
           language === "zh" ? "失败" : "failed",
         );
         await expect(
-          error.locator("summary .tool-status svg.lucide-circle-alert"),
+          error.locator("summary .tool-row-state svg.lucide-circle-alert"),
         ).toHaveCount(1);
         await expect(error.locator("summary .tool-success-mark")).toHaveCount(
           0,
@@ -17660,7 +17697,7 @@ test.describe("ask tool card", () => {
           "title",
           zh ? "执行中" : "running",
         );
-        await expect(card.locator("summary .tool-status svg.spin")).toHaveCount(
+        await expect(card.locator("summary .tool-row-state svg.spin")).toHaveCount(
           1,
         );
         await expect(card.locator(".ask-empty")).toBeVisible();
@@ -17672,7 +17709,7 @@ test.describe("ask tool card", () => {
           "title",
           zh ? "已完成" : "done",
         );
-        await expect(card.locator("summary .tool-status svg.spin")).toHaveCount(
+        await expect(card.locator("summary .tool-row-state svg.spin")).toHaveCount(
           0,
         );
         await expect(card.locator(".tool-elapsed")).toHaveText("0.0s");
@@ -18829,11 +18866,11 @@ test.describe("delegation tool card", () => {
       });
       await expect(card).toHaveJSProperty("open", false);
       await expect(estimate).toBeVisible();
-      await expect(estimate).toHaveAttribute("value", "20");
+      await expect(estimate).toHaveAttribute("aria-valuenow", "20");
       await expect(summary.getByText("20%", { exact: true })).toBeVisible();
       await expect(card.locator(".delegation-report")).toHaveCount(0);
       sendText();
-      await expect(estimate).toHaveAttribute("value", "45");
+      await expect(estimate).toHaveAttribute("aria-valuenow", "45");
       await expect(card).toHaveJSProperty("open", false);
       await summary.click();
       await expect(card.locator(".delegation-report")).toContainText(progress);
@@ -18842,13 +18879,13 @@ test.describe("delegation tool card", () => {
       await expect(
         page.getByText("Prompt restored from snapshot"),
       ).toBeVisible();
-      await expect(estimate).toHaveAttribute("value", "45");
+      await expect(estimate).toHaveAttribute("aria-valuenow", "45");
       await expect(card.locator(".delegation-report")).toContainText(progress);
 
       finishDelegation();
       await expect(card).toHaveClass(/tool-done/);
-      await expect(estimate).toHaveAttribute("value", "100");
-      await expect(summary.getByText("100%", { exact: true })).toBeVisible();
+      await expect(estimate).toHaveCount(0);
+      await expect(summary.locator(".tool-success-mark")).toBeVisible();
       await expect(card.locator(".delegation-report h1")).toHaveText("Report");
     } finally {
       releaseSnapshot();
@@ -18886,8 +18923,8 @@ test.describe("delegation tool card", () => {
         summary.getByRole("progressbar", {
           name: language === "zh" ? "估算进度" : "Estimated progress",
         }),
-      ).toBeVisible();
-      await expect(summary.getByText("100%", { exact: true })).toBeVisible();
+      ).toHaveCount(0);
+      await expect(summary.locator(".tool-success-mark")).toBeVisible();
       await summary.click();
       await expect(card.locator(".delegation-task")).toHaveText(args.task);
       await expect(card.locator(".delegation-role")).toHaveText(args.role);
@@ -18913,6 +18950,7 @@ test.describe("delegation tool card", () => {
       await expect(raw.locator("pre")).toBeHidden();
       await execution.locator("summary").click();
       await expect(execution.locator("dd")).toHaveText([
+        args.task,
         "8",
         "300s",
         "child-1",
