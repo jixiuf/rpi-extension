@@ -17,7 +17,6 @@ import {
   type ReactNode,
 } from "react";
 import {
-  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowDownToLine,
@@ -53,6 +52,7 @@ import {
   Sparkles,
   SquarePen,
   Sun,
+  Target,
   Timer,
   Volume2,
   VolumeX,
@@ -70,6 +70,10 @@ import type { ProjectFileLink } from "./messageLinks";
 import { speakableText, splitForSpeech } from "./speech";
 import { MarkdownBody } from "./MarkdownBody";
 import { ShellCommand } from "./ShellCommand";
+import { GrepResult, parseGrepOutput } from "./GrepResult";
+import { extensionToolPresentation } from "./extensionToolPresentation";
+import { StructuredToolResult } from "./StructuredToolResult";
+import { playwrightFailure, ShellTestFailure } from "./ShellTestFailure";
 import { SessionAnswerBadge, SessionIssueBadge } from "./SessionIssueBadge";
 import { ConversationTimeline } from "./ConversationTimeline";
 import { MessageSearch } from "./MessageSearchPanel";
@@ -180,21 +184,26 @@ import {
   isRetryablePushRead,
   SESSION_PUSH_EVENTS,
 } from "./sessionPush";
-import { restoreRowsWithNotes } from "./localNotes";
-import { useRunTimings, timingByRow } from "./useRunTimings";
+import { isHiddenCompletionNote, restoreRowsWithNotes } from "./localNotes";
+import { GoalWaitNotice } from "./GoalWaitNotice";
+import {
+  useRunTimings,
+  useSessionRunTimings,
+  timingByRow,
+} from "./useRunTimings";
 import { groupTodoUpdates, isTodoTool } from "./todoGroups";
 import { RunElapsed } from "./RunElapsed";
-import { ExecutionTrace } from "./ExecutionTracePanel";
+import { SessionWork } from "./SessionWork";
 import {
   ToolProgramChildren,
   ToolProgramProvider,
 } from "./ToolProgramChildren";
 import { parentToolCallId } from "./toolProgram";
-import { useExecutionTrace } from "./useExecutionTrace";
-import { traceView } from "./executionTrace";
 import { AttachmentCard, UserMessageBody } from "./AttachmentCard";
 import {
   ToolDisclosure,
+  ToolDetailDisclosure,
+  ToolOutputPane,
   toolSummary,
   useToolExpansion,
   type ToolExpansion,
@@ -218,6 +227,7 @@ import {
   rowsFromAssistant,
   rowsFromMessages,
   rowsFromUser,
+  groupConsecutiveGoalWaits,
   prependRows,
   upsertTool,
   withoutPrefix,
@@ -227,7 +237,11 @@ import {
   isShellTool,
   readOutput,
   shellCommand,
-  shellOutput,
+  shellResult,
+  fileToolKind,
+  formattedToolJson,
+  toolResultSummaryKind,
+  toolResultMetadata,
   planInfo,
   isPlanTool,
   todoInfo,
@@ -582,23 +596,53 @@ function fencedCode(text: string, syntax: string) {
   return `${fence}${syntax}\n${text.replace(/\r\n/g, "\n")}\n${fence}`;
 }
 
+function nativeReadRange(args: unknown, text: string) {
+  const offset = args && typeof args === "object" && "offset" in args ? args.offset : 1;
+  if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 || !text || /^\[Line \d+ is /.test(text)) return;
+  const first = Math.max(offset, 1);
+  const normalized = text.replace(/\r\n/g, "\n");
+  const suffix = /\n\n(\[(?:Showing lines \d+-\d+ of \d+(?: \([^\n]+\))?|\d+ more lines in file)\. Use offset=\d+ to continue\.\])$/.exec(normalized);
+  const source = suffix ? normalized.slice(0, suffix.index) : normalized;
+  const last = first + source.split("\n").length - 1;
+  if (Number.isSafeInteger(last)) return { first, last, source, notice: suffix?.[1] };
+}
+
 /** Render read results as source code instead of wrapping them as prose. */
 function ReadCode({
   path,
   text,
+  range,
   language,
 }: {
   path: string;
   text: string;
+  range?: ReturnType<typeof nativeReadRange>;
   language: Language;
 }) {
+  const syntax = syntaxForPath(path);
+  const filename = path.split(/[/\\]/).at(-1);
+  const title = filename === "SKILL.md" ? filename : path;
   return (
     <div className="read-code">
-      {path && <div className="read-code-path">{path}</div>}
       <MarkdownBody
-        text={fencedCode(text, syntaxForPath(path))}
+        text={fencedCode(range?.source ?? text, syntax)}
         language={language}
+        allowCodeWrap
+        firstCodeLine={range?.first}
+        codeHeader={title ? (
+          <span className="read-code-file">
+            <span className="read-code-path" title={path}>{title}</span>
+            {range ? (
+              <span className="read-code-syntax">
+                {range.first === range.last
+                  ? translate(language, "readCodeLine", { line: range.first })
+                  : translate(language, "readCodeLines", { first: range.first, last: range.last })}
+              </span>
+            ) : syntax !== "text" && <span className="read-code-syntax">{syntax.toUpperCase()}</span>}
+          </span>
+        ) : undefined}
       />
+      {range?.notice && <p className="read-code-notice">{range.notice}</p>}
     </div>
   );
 }
@@ -618,6 +662,7 @@ const FOOTER_METRIC_ICONS: Partial<Record<FooterMetric, LucideIcon>> = {
   cached: DatabaseZap,
   cache: Database,
   context: Gauge,
+  work: Timer,
 };
 
 function formatFooterTokens(value: number | null) {
@@ -1186,26 +1231,53 @@ export default function App() {
       if (!root) return;
       const composer = root.querySelector<HTMLElement>(".composer");
       const toolbar = root.querySelector<HTMLElement>(".toolbar");
+      const viewport = window.visualViewport;
       const composerTop = composer?.getBoundingClientRect().top;
       const toolbarBottom = toolbar?.getBoundingClientRect().bottom ?? 0;
-      const visibleTop = Math.max(
-        toolbarBottom,
-        window.visualViewport?.offsetTop ?? 0,
+      const visibleTop = Math.max(toolbarBottom, viewport?.offsetTop ?? 0);
+      const visibleBottom = viewport?.height
+        ? Math.min(window.innerHeight, viewport.offsetTop + viewport.height)
+        : window.innerHeight;
+      const paletteBottom = Math.min(
+        visibleBottom,
+        composerTop ?? visibleBottom,
       );
-      const available =
-        composerTop === undefined
-          ? 340
-          : Math.floor(composerTop - visibleTop - 8);
-      // Some mobile browsers shrink the layout viewport without updating
-      // VisualViewport.offsetTop. Bound the palette by the live visual height
-      // as well: even if that offset is stale, the menu stays short enough to
-      // leave the toolbar and the first commands visible.
-      const visualHeight = window.visualViewport?.height;
-      const visualBound = visualHeight ? Math.floor(visualHeight * 0.45) : 340;
+      const available = Math.floor(paletteBottom - visibleTop - 8);
+      // Bound the palette by real DOM geometry instead of a percentage of the
+      // visible height. On a keyboard-sized phone that percentage can still be
+      // taller than the strip above the composer, so the palette grew upward
+      // behind the toolbar and its first row was clipped.
       root.style.setProperty(
         "--slash-keyboard-max-height",
-        `${Math.max(96, Math.min(340, available, visualBound))}px`,
+        `${Math.max(96, Math.min(340, available))}px`,
       );
+      // The palette must also scroll from its top edge: `flex-end` would keep
+      // the bottom rows in view and hide the first command behind the toolbar.
+      root.style.setProperty(
+        "--slash-keyboard-align",
+        paletteBottom < visibleBottom ? "flex-start" : "flex-end",
+      );
+      // Phones: size the shell from the visible area so the composer's bottom
+      // edge lands on the soft keyboard instead of behind it. `100dvh` follows
+      // the layout viewport, which Chromium keeps at the full screen while the
+      // keyboard only shrinks the visual viewport; that mismatch produced a
+      // tall blank band under the composer.
+      // Only an unscaled, top-anchored, shortened visual viewport means "the
+      // keyboard took the bottom of the screen". A pinch zoom changes `scale`,
+      // a panned viewport reports `offsetTop`, and browsers that already resize
+      // the layout viewport report the same height for both, so each of those
+      // keeps the CSS viewport height.
+      if (viewport) {
+        const visible = Math.round(viewport.height);
+        const keyboardTookBottom =
+          viewport.scale === 1 &&
+          viewport.offsetTop < 1 &&
+          visible > 0 &&
+          visible < Math.round(window.innerHeight);
+        if (keyboardTookBottom)
+          root.style.setProperty("--app-height", `${visible}px`);
+        else root.style.removeProperty("--app-height");
+      }
     };
     const schedule = () => requestAnimationFrame(measure);
     measure();
@@ -1378,9 +1450,9 @@ export default function App() {
   const [connectionError, setConnectionError] = useState("");
   const reportedConnectionErrors = useRef(new Set<string>());
   const [sidebar, setSidebar] = useState(() => window.innerWidth >= 768);
-  // The right-hand slot owns three mutually exclusive sheets: runtime settings,
-  // the session details sheet and the standalone execution trace pane.
-  type PanelView = false | "settings" | "details" | "trace";
+  // The right-hand slot owns two mutually exclusive sheets: runtime settings
+  // and the session details sheet.
+  type PanelView = false | "settings" | "details";
   const [panel, setPanel] = useState<PanelView>(false);
   // Deep link: open the provider manager from the details sheet (hosts without
   // set_model hide the composer model menu, so this is their only entry).
@@ -1482,16 +1554,52 @@ export default function App() {
   const failedEarlierCursor = useRef<string | null>(null);
   const continueEarlier = useRef<number | null>(null);
   const viewportFill = useRef({ navigation: -1, pages: 0 });
-  const traceBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
-  const historical = useHistoricalMessages(sessionId, traceBinding);
+  const streamBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
+  const historical = useHistoricalMessages(sessionId, streamBinding);
   const visibleBufferedAssistant =
-    !historical.active && bufferedAssistant?.binding === traceBinding
+    !historical.active && bufferedAssistant?.binding === streamBinding
       ? bufferedAssistant
       : null;
   const hasTranscriptRows = Boolean(
     rows.length || visibleBufferedAssistant?.rows.length,
   );
-  const displayedRows = historical.active ? historical.rows : rows;
+  const transcriptRows = historical.active ? historical.rows : rows;
+  const displayedRows = useMemo(
+    () => groupConsecutiveGoalWaits(transcriptRows),
+    [transcriptRows],
+  );
+  // The footer totals every finished native run in the session. Per-row timing
+  // queries are bounded by the visible transcript window and can exclude older
+  // rounds after pagination or a history jump.
+  const sessionWorkEnabled = footerMetrics.includes("work");
+  const sessionTimings = useSessionRunTimings(
+    sessionId,
+    `${connectionRevision}:${navigationRevision.current}`,
+    sessionWorkEnabled &&
+      !desktopAttached &&
+      !loadingSession &&
+      Boolean(capabilities),
+    settleTick,
+  );
+  const sessionWorkMs = useMemo(
+    () =>
+      sessionTimings.length
+        ? sessionTimings.reduce(
+            (total, timing) =>
+              total +
+              (Number.isFinite(timing.elapsedMs) ? timing.elapsedMs : 0),
+            0,
+          )
+        : null,
+    [sessionTimings],
+  );
+  // Fast transcript refreshes omit native history. Keep the live clock bound to
+  // the selected session and run boundary independently of the diagnostics page.
+  const runClockBinding = `${streamBinding}:${settleTick}`;
+  const [nativeRunStart, setNativeRunStart] = useState<{
+    binding: string;
+    timestamp: number;
+  }>();
   const showToolCallCount = footerMetrics.includes("tools");
   const loadedToolCallCount = useMemo(() => {
     if (!showToolCallCount || loadingSession) return null;
@@ -1623,29 +1731,36 @@ export default function App() {
             document.querySelectorAll<HTMLElement>("[data-transcript-row]"),
           ).find((element) => element.dataset.transcriptRow === result.rowId)
         : null;
-      if (target && transcriptRef.current) {
+      const transcript = transcriptRef.current;
+      if (target && transcript) {
         followingRef.current = false;
         setFollowing(false);
-        transcriptRef.current.scrollTop +=
-          target.getBoundingClientRect().top -
-          transcriptRef.current.getBoundingClientRect().top -
+        let destination = target;
+        const notice = target.querySelector<HTMLDetailsElement>(
+          "details.goal-wait-notice",
+        );
+        if (notice) {
+          notice.open = true;
+          const needle = messageSearchQuery.trim().toLocaleLowerCase();
+          destination =
+            Array.from(
+              notice.querySelectorAll<HTMLElement>(
+                ".goal-wait-details p, .goal-wait-details li",
+              ),
+            ).find((item) =>
+              item.textContent?.toLocaleLowerCase().includes(needle),
+            ) ?? target;
+        }
+        transcript.scrollTop +=
+          destination.getBoundingClientRect().top -
+          transcript.getBoundingClientRect().top -
           12;
         return;
       }
       if (result.leafId)
         historical.open({ entryId: result.entryId, leafId: result.leafId });
     },
-    [historical, messageSearchResults],
-  );
-  const {
-    state: traceState,
-    snapshot: traceSnapshot,
-    event: traceEvent,
-    clear: clearTrace,
-  } = useExecutionTrace(traceBinding);
-  const executionTrace = useMemo(
-    () => traceView(traceState, runTimings),
-    [traceState, runTimings],
+    [historical, messageSearchQuery, messageSearchResults],
   );
   const todoOwners = useRef<{
     sessionId: string;
@@ -1774,6 +1889,7 @@ export default function App() {
     context: displayContext
       ? `${formatTokens(displayContext.tokens)} / ${formatTokens(displayContext.window)}`
       : "—",
+    work: "—",
     input: formatFooterTokens(inputTokenCount(displayStats)),
     output: formatFooterTokens(outputTokenCount(displayStats)),
     total: formatFooterTokens(totalTokenCount(displayStats)),
@@ -2536,25 +2652,17 @@ export default function App() {
     "awaiting_input",
   ].includes(activeSession?.status ?? "");
   const slashCommands = useMemo<SlashCommand[]>(() => {
-    const model = models.find(
-      (entry) =>
-        entry.id === runtime?.modelId && entry.provider === runtime?.provider,
-    );
     return [
       {
         name: "/model",
         usage: "/model <provider/model or name>",
-        hint: t("slashModel", {
-          value: model?.name ?? runtime?.modelId ?? t("unknownModel"),
-        }),
+        hint: t("slashModel"),
         enabled: supported.has("set_model"),
       },
       {
         name: "/thinking",
         usage: "/thinking <level>",
-        hint: t("slashThinking", {
-          value: valueLabel(language, runtime?.thinkingLevel ?? "—"),
-        }),
+        hint: t("slashThinking"),
         enabled: supported.has("set_thinking_level"),
       },
       {
@@ -2594,7 +2702,7 @@ export default function App() {
         enabled: true,
       },
     ];
-  }, [models, runtime, supported, language, t]);
+  }, [supported, t]);
 
   const slashMatches = useMemo(() => {
     const query = draft.trim().toLowerCase();
@@ -2684,8 +2792,6 @@ export default function App() {
           event.type === "message_end")
       )
         return;
-      // Presentation only: observe the same deduplicated data, never the protocol cursor.
-      traceEvent(event, seq);
       // Dialog controls may already have been shown while transcript I/O was
       // pending. Replaying that history must not reopen a closed question or
       // reset the answer being edited.
@@ -3025,7 +3131,6 @@ export default function App() {
       patchCompacting,
       refreshRuntimeContext,
       showNextDialog,
-      traceEvent,
     ],
   );
 
@@ -3065,7 +3170,6 @@ export default function App() {
     diagnosticsAbort.current?.abort();
     rowsBySession.current.clear();
     setPreviewRows(null);
-    clearTrace();
     source.current?.close();
     setAuthenticated(false);
     setAuthRequired(true);
@@ -3092,7 +3196,7 @@ export default function App() {
     clearDrafts();
     // Signing out drops every other composer field; the ring must not survive.
     setComposerActionPending(null);
-  }, [clearDrafts, clearTrace, patchCompacting]);
+  }, [clearDrafts, patchCompacting]);
 
   const refreshSessions = useCallback(
     (
@@ -3926,7 +4030,6 @@ export default function App() {
           resyncStream();
           return;
         }
-        traceSnapshot(snapshot, "refresh");
         restoreSnapshotStatus(
           snapshot,
           dialogEventSeq.current !== dialogSeqBeforeRead,
@@ -4066,7 +4169,7 @@ export default function App() {
             return;
           }
           const view = projectBufferedAssistant(event);
-          if (view) setBufferedAssistant({ ...view, binding: traceBinding });
+          if (view) setBufferedAssistant({ ...view, binding: streamBinding });
           return;
         }
         handleEvent(event);
@@ -4218,7 +4321,6 @@ export default function App() {
         if (snapshot) {
           previewRequest.abort();
           setPreviewRows(null);
-          traceSnapshot(snapshot, "initial");
           const restored = installTranscriptWindow(snapshot, true);
           setRows((previous) => restoreRowsWithNotes(restored, previous));
           setLeafId(snapshot.leafId ?? "");
@@ -4355,7 +4457,6 @@ export default function App() {
     sessionId,
     connectionRevision,
     showNextDialog,
-    traceSnapshot,
     refreshSessions,
     sessionPush,
     sessionWebSocket,
@@ -4490,6 +4591,31 @@ export default function App() {
             );
         });
       }
+      // `openOperations` only feeds the live work clock, so the history read
+      // runs only while a run is in flight. An idle session never gains an
+      // extra diagnostics read just because the session work readout is
+      // visible, and the idle sequence stays queue, stats, auth.
+      if (sessionWorkEnabled && runActive && supported.has("get_history")) {
+        jobs.push(async () => {
+          const value = await api.history(id, {}, controller.signal);
+          if (!current()) return;
+          if (runActive) {
+            const timestamp = value.openOperations?.find((record) => {
+              const intent = record.intent as
+                | { kind?: unknown }
+                | null
+                | undefined;
+              return record.lane === "main" && intent?.kind === "run";
+            })?.timestamp;
+            if (
+              typeof timestamp === "number" &&
+              Number.isSafeInteger(timestamp) &&
+              timestamp > 0
+            )
+              setNativeRunStart({ binding: runClockBinding, timestamp });
+          }
+        });
+      }
       if (actions.has("provider_auth") && supported.has("get_auth_status")) {
         jobs.push(async () => {
           await api.authStatus(id, controller.signal);
@@ -4516,7 +4642,15 @@ export default function App() {
           diagnosticsAbort.current = null;
       }
     },
-    [supported, actions, clearAccess, refreshQueue],
+    [
+      supported,
+      actions,
+      clearAccess,
+      refreshQueue,
+      runActive,
+      runClockBinding,
+      sessionWorkEnabled,
+    ],
   );
 
   // Older servers only expose the current queue as a read. Modern streams
@@ -5338,7 +5472,6 @@ export default function App() {
           return;
         if (failedEarlierCursor.current === cursor)
           failedEarlierCursor.current = null;
-        traceSnapshot(page, "older");
         const older = rowsFromMessages(page.messages);
         const nextId = page.firstId ?? "";
         const more = Boolean(
@@ -5391,7 +5524,6 @@ export default function App() {
       mutationPending,
       supported,
       rememberTranscriptPosition,
-      traceSnapshot,
     ],
   );
 
@@ -7380,21 +7512,6 @@ export default function App() {
             >
               <ListOrdered size={17} aria-hidden="true" />
             </button>
-            {!desktopAttached && sessionId && (
-              <button
-                type="button"
-                className={`icon-button ${panel === "trace" ? "selected" : ""}`}
-                aria-label={t("executionTrace")}
-                aria-pressed={panel === "trace"}
-                title={t("executionTrace")}
-                onClick={() => {
-                  setWorkbenchOpen(false);
-                  setPanel(panel === "trace" ? false : "trace");
-                }}
-              >
-                <Activity size={17} aria-hidden="true" />
-              </button>
-            )}
             {project && actions.has("files") && (
               <button
                 className={`icon-button ${workbenchOpen && !panel ? "selected" : ""}`}
@@ -7872,7 +7989,7 @@ export default function App() {
 
                   <ProjectImageContext.Provider value={desktopAttached ? undefined : project}>
                     <ToolProgramProvider
-                      key={`${traceBinding}:${historical.active}:${historical.target?.entryId ?? ""}:${historical.page?.firstId ?? ""}`}
+                      key={`${streamBinding}:${historical.active}:${historical.target?.entryId ?? ""}:${historical.page?.firstId ?? ""}`}
                       sessionId={sessionId}
                       enabled={!desktopAttached && !loadingSession && !connectionFailed}
                     >
@@ -8131,6 +8248,21 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {attachments.length > 0 && (
+                <div
+                  className="composer-attachments"
+                  aria-label={t("attachedFiles")}
+                >
+                  {attachments.map((file) => (
+                    <AttachmentCard
+                      key={file.path}
+                      {...file}
+                      language={language}
+                      onRemove={() => removeAttachment(file.path)}
+                    />
+                  ))}
+                </div>
+              )}
               <div
                 className={`composer${dropping ? " composer-dropping" : ""}`}
                 onDragEnter={onComposerDragEnter}
@@ -8155,21 +8287,6 @@ export default function App() {
                   <div className="composer-drop-hint" aria-hidden="true">
                     <Paperclip size={14} />
                     <span>{t("dropFilesHere")}</span>
-                  </div>
-                )}
-                {attachments.length > 0 && (
-                  <div
-                    className="composer-attachments"
-                    aria-label={t("attachedFiles")}
-                  >
-                    {attachments.map((file) => (
-                      <AttachmentCard
-                        key={file.path}
-                        {...file}
-                        language={language}
-                        onRemove={() => removeAttachment(file.path)}
-                      />
-                    ))}
                   </div>
                 )}
                 <textarea
@@ -8399,6 +8516,23 @@ export default function App() {
                 >
                   <div className="slim-metrics-readouts">
                     {footerMetrics.map((metric) => {
+                      if (metric === "work") {
+                        return (
+                          <SessionWork
+                            key={`${runClockBinding}:work`}
+                            completedMs={sessionWorkMs}
+                            running={
+                              runActive && !loadingSession && !connectionFailed
+                            }
+                            startedAt={
+                              nativeRunStart?.binding === runClockBinding
+                                ? nativeRunStart.timestamp
+                                : undefined
+                            }
+                            language={language}
+                          />
+                        );
+                      }
                       const { label, shortLabel } = FOOTER_METRIC_LABELS[metric];
                       const value = footerValues[metric];
                       const name = `${t(label)}: ${value}`;
@@ -8559,14 +8693,6 @@ export default function App() {
             </SessionDetailsPanel>
           )}
 
-          {panel === "trace" && sessionId && (
-            <ExecutionTrace
-              key={traceBinding}
-              view={executionTrace}
-              language={language}
-              onClose={() => setPanel(false)}
-            />
-          )}
         </main>
       </section>
     </div>
@@ -9192,17 +9318,31 @@ const RowView = memo(function RowView({
   const t = (key: MessageKey) => translate(language, key);
   if (row.kind === "boundary") return null;
   if (row.kind === "note") {
+    if (row.goalWait)
+      return <GoalWaitNotice wait={row.goalWait} language={language} />;
+    if (row.goalDispatch) {
+      const { label, title } = row.goalDispatch;
+      return (
+        <details className="thinking-row goal-dispatch-notice">
+          <summary>
+            <Target size={13} aria-hidden="true" />
+            <span>{t(label)}</span>
+            {title && <span className="goal-dispatch-title">{title}</span>}
+            <ChevronDown
+              size={13}
+              className="goal-dispatch-chevron"
+              aria-hidden="true"
+            />
+          </summary>
+          <div className="prose goal-dispatch-detail">{row.text}</div>
+        </details>
+      );
+    }
     const values = row.translation?.values;
     const isRunStatus =
       row.translation?.key === "liveRun" ||
       row.translation?.key === "restoredRun";
-    if (
-      isRunStatus &&
-      values?.outcome === "completed" &&
-      !values.aborted &&
-      !values.reason
-    )
-      return null;
+    if (isHiddenCompletionNote(row)) return null;
     return (
       <p className={`transcript-note muted${isRunStatus ? " run-status" : ""}`}>
         {row.translation
@@ -9394,17 +9534,46 @@ function ToolRowView({
         language={language}
       />
     );
-  const resultText = typeof row.result === "string" ? row.result : null;
-  const isRead = ["read", "read_file", "readfile", "cat"].includes(
-    row.name
-      .trim()
-      .toLowerCase()
-      .replace(/^functions\./, ""),
+  const resultKind = toolResultSummaryKind(row.name);
+  const resultMetadata = row.status === "done" && resultKind
+    ? toolResultMetadata(row.name, resultKind, row.result)
+    : undefined;
+  const formatMetadata = (metadata: NonNullable<typeof resultMetadata>) => {
+    if (metadata.key === "toolHttpStatus")
+      return translate(language, metadata.key, { code: metadata.code });
+    const key = metadata.count !== 1
+      ? metadata.key
+      : metadata.key === "toolEntryCount" ? "toolSingleEntry" : "toolSingleMatch";
+    return translate(language, key, { count: metadata.count });
+  };
+  const extension = extensionToolPresentation(row.name);
+  const resultRecord = row.result && typeof row.result === "object" && !Array.isArray(row.result)
+    ? row.result as Record<string, unknown>
+    : undefined;
+  const envelope = Array.isArray(resultRecord?.content);
+  const resultDetails = extension?.group && envelope ? resultRecord?.details : undefined;
+  const resultText = (
+    resultKind || (extension && envelope)
+      ? readOutput(row.result)
+      : typeof row.result === "string"
+        ? row.result
+        : extension && row.result != null && !row.images?.length
+          ? safeJson(row.result)
+          : null
   );
+  const formattedJson = resultText ? formattedToolJson(resultText) : undefined;
+  const isRead = fileToolKind(row.name) === "read";
   const readResultText =
     isRead && row.status !== "error" ? readOutput(row.result) : null;
-  const readResult = readResultText !== null;
   const readPath = isRead ? pathOfArgs(row.args) : "";
+  const toolName = row.name.trim().toLowerCase().replace(/^functions\./, "");
+  const grep = row.status === "done" && (toolName === "grep" || toolName === "rg") && resultText && !formattedJson
+    ? parseGrepOutput(resultText)
+    : null;
+  const grepPattern = grep && row.args && typeof row.args === "object" && "pattern" in row.args
+    ? row.args.pattern
+    : undefined;
+  const readRange = readResultText && toolName === "read" ? nativeReadRange(row.args, readResultText) : undefined;
   const showReadImages =
     isRead && row.status !== "error" && !!row.images?.length;
   const filename = readPath.split(/[\\/]/).pop();
@@ -9416,49 +9585,71 @@ function ToolRowView({
     />
   ));
   const summary = toolSummary(row.name, row.args, row.status, language);
-  const output = readResult ? (
-    <ReadCode path={readPath} text={readResultText} language={language} />
-  ) : showReadImages ? null : resultText !== null ? (
-    isMarkdownText(resultText) ? (
-      <MarkdownBody text={resultText} language={language} />
-    ) : (
-      <pre className="tool-result-pre">{resultText}</pre>
-    )
-  ) : row.result !== undefined ? (
-    <pre>{safeJson(row.result)}</pre>
-  ) : (
-    <pre className="muted">{t("noOutput")}</pre>
-  );
+  const outputHeading = (resultKind === "search" ? "toolMatches" : resultKind === "directory" ? "toolDirectoryContents" : resultKind === "page" ? "toolPageExcerpt" : undefined) ??
+    (formattedJson ? "toolStructuredOutput" : "output");
   return (
     <>
       <ToolDisclosure
         expansion={expansion}
         toolName={row.name}
         {...summary}
+        targetIsPath={Boolean(fileToolKind(row.name) && readPath)}
         status={row.status}
         language={language}
+        meta={resultMetadata && formatMetadata(resultMetadata)}
         timing={
           row.timing && <ToolElapsed timing={row.timing} language={language} />
         }
       >
         <div className="tool-detail">
-          {!showReadImages && images}
-          {row.args !== undefined && (
-            <>
-              <h4>{t("input")}</h4>
-              <pre className="tool-arguments">{safeJson(row.args)}</pre>
-            </>
+          {!showReadImages && (
+            readResultText !== null ? (
+              <ReadCode path={readPath} text={readResultText} range={readRange} language={language} />
+            ) : (
+              <ToolOutputPane title={t(outputHeading)}>
+                {resultText !== null && resultText.trim() ? (
+                  grep ? (
+                    <GrepResult result={grep} query={typeof grepPattern === "string" ? grepPattern : ""} />
+                  ) : formattedJson && extension ? (
+                    <StructuredToolResult text={formattedJson} language={language} />
+                  ) : !formattedJson && isMarkdownText(resultText) ? (
+                    <MarkdownBody text={resultText} language={language} />
+                  ) : (
+                    <pre className="tool-result-pre">{formattedJson ?? resultText}</pre>
+                  )
+                ) : resultText === null && row.result !== undefined &&
+                    (!extension || !envelope || (!row.images?.length && resultDetails == null)) ? (
+                  <pre>{safeJson(row.result)}</pre>
+                ) : !images?.length && (
+                  <pre className="muted">{t("noOutput")}</pre>
+                )}
+                {images}
+              </ToolOutputPane>
+            )
           )}
-          {output && (
-            <>
-              <h4>{t("output")}</h4>
-              {output}
-            </>
+          {resultDetails != null && (
+            <ToolDetailDisclosure label={t("toolResultDetails")}>
+              <pre className="tool-arguments">{safeJson(resultDetails)}</pre>
+            </ToolDetailDisclosure>
+          )}
+          {row.args !== undefined && (
+            <ToolDetailDisclosure
+              label={t("toolCallArguments")}
+            >
+              <pre className="tool-arguments">{safeJson(row.args)}</pre>
+            </ToolDetailDisclosure>
           )}
           {history}
         </div>
       </ToolDisclosure>
-      {showReadImages && <div className="read-image-previews">{images}</div>}
+      {showReadImages && (
+        <div className="read-image-previews">
+          {images}
+          {readResultText?.trim() && (
+            <p className="read-image-caption">{readResultText}</p>
+          )}
+        </div>
+      )}
     </>
   );
 }
@@ -9893,26 +10084,13 @@ function ShellCard({
   language: Language;
 }) {
   const t = (key: MessageKey) => translate(language, key);
-  const { command, meta } = shellCommand(row.args);
-  const output = shellOutput(row.result);
-  const resultObj =
-    row.result && typeof row.result === "object" && !Array.isArray(row.result)
-      ? (row.result as Record<string, unknown>)
-      : null;
-  const exitCode =
-    resultObj && typeof resultObj.exitCode === "number"
-      ? String(resultObj.exitCode)
-      : resultObj && typeof resultObj.code === "number"
-        ? String(resultObj.code)
-        : "";
-  const hasStderr =
-    resultObj &&
-    typeof resultObj.stderr === "string" &&
-    !!resultObj.stderr.trim();
+  const { command, description, meta } = shellCommand(row.args);
+  const { output, exitCode, stderr } = shellResult(row.result);
+  const testFailure = row.status === "error" ? playwrightFailure(output) : undefined;
   const metaParts = [
     meta,
-    exitCode ? `exit ${exitCode}` : "",
-    hasStderr ? "stderr" : "",
+    exitCode === undefined ? "" : "exit " + exitCode,
+    stderr ? "stderr" : "",
   ].filter(Boolean);
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -9938,6 +10116,9 @@ function ShellCard({
       language={language}
       target={command || row.name}
       targetClassName="shell-command"
+      meta={testFailure
+        ? translate(language, "shellTestsFailed", { count: testFailure.count })
+        : exitCode !== undefined && exitCode !== 0 ? `exit ${exitCode}` : undefined}
       timing={
         row.timing && <ToolElapsed timing={row.timing} language={language} />
       }
@@ -9945,33 +10126,50 @@ function ShellCard({
       <div className="tool-detail shell-detail">
         <div className="shell-window">
           <div className="shell-command-heading">
-            <span className="shell-branch" aria-hidden="true">
-              └
-            </span>
-            <span className="shell-title">{row.name}</span>
+            {command ? (
+              <div className="shell-command-text">
+                <ShellCommand command={command} language={language} />
+              </div>
+            ) : (
+              <span className="shell-title">{row.name}</span>
+            )}
             {command && (
               <button
                 type="button"
                 className="shell-copy"
+                aria-label={t(copied ? "copied" : "copyCommand")}
+                title={t(copied ? "copied" : "copyCommand")}
                 onClick={() => void copyCommand()}
               >
-                {copied ? <Check size={12} /> : <Copy size={12} />}
-                {copied ? t("copied") : t("copyCommand")}
+                {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
               </button>
+            )}
+            {(description || metaParts.length > 0) && (
+              <div className="shell-command-context">
+                {description && <span className="shell-description">{description}</span>}
+                {metaParts.length > 0 && (
+                  <span className="shell-meta">{metaParts.join(" · ")}</span>
+                )}
+              </div>
             )}
           </div>
           <div className="shell-body">
-            {command && <ShellCommand command={command} language={language} />}
-            {output ? (
+            {testFailure ? (
+              <>
+                <ShellTestFailure result={testFailure} language={language} />
+                <ToolDetailDisclosure label={t("shellTerminalOutput")} className="shell-full-output">
+                  <pre className="shell-output">{output}</pre>
+                </ToolDetailDisclosure>
+              </>
+            ) : output ? (
               <pre className="shell-output">{output}</pre>
             ) : (
-              <pre className="shell-empty muted">{t("noOutput")}</pre>
+              <pre className="shell-empty muted">
+                {t(row.status === "pending" ? "toolWaitingToStart" : row.status === "running" ? "toolWaitingForOutput" : "noOutput")}
+              </pre>
             )}
           </div>
         </div>
-        {metaParts.length > 0 && (
-          <p className="shell-meta">{metaParts.join(" · ")}</p>
-        )}
       </div>
     </ToolDisclosure>
   );
