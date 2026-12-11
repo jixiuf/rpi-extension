@@ -549,30 +549,33 @@ async fn disconnect_drains_a_slow_reader_while_writes_keep_progressing() {
     assert!(start.elapsed() > OUTPUT_DRAIN_GRACE);
 }
 
-/// The first-prompt anchor names the session; the dispatcher sends the
-/// `session_info_update` after the prompt response, and only once.
+/// A busy request cannot write or consume the accepted request's title.
 #[tokio::test]
-async fn dispatcher_sends_first_prompt_title_after_the_prompt_response() {
+async fn dispatcher_routes_title_to_the_native_accepted_prompt() {
     let (out, peer) = tokio::io::duplex(65536);
     let writer = Arc::new(Writer::with_output(out));
     let mut lines = BufReader::new(peer).lines();
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let (prompts, mut native_prompts) = mpsc::unbounded_channel();
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let (_stop_tx, stop) = watch::channel(false);
     let root = std::env::temp_dir().join(format!("acp-dispatch-title-{}", uuid::Uuid::new_v4()));
-    std::env::set_var("RPI_ACP_SESSION_DIR", &root);
     let fixture_worker = Arc::new(StdMutex::new(None));
     let fixture_handle = Arc::clone(&fixture_worker);
+    let fixture_root = root.clone();
     let server = run_connection_with_test_opener(
         stop,
         || poll(&mut rx),
         None,
-        writer.clone(),
+        writer,
         Err("unused".into()),
         sessions.clone(),
         move |id, _cwd| {
             let fixture_handle = Arc::clone(&fixture_handle);
+            let directory = fixture_root.join(&id);
+            let prompts = prompts.clone();
             async move {
+                std::fs::create_dir_all(&directory).unwrap();
                 let (native_out, native_peer) = tokio::io::duplex(65536);
                 let (host, events) = HostSession::test_connection_with_ready(
                     native_out,
@@ -583,31 +586,23 @@ async fn dispatcher_sends_first_prompt_title_after_the_prompt_response() {
                     let mut commands = BufReader::new(native_peer).lines();
                     while let Some(line) = commands.next_line().await.unwrap() {
                         let command: Value = serde_json::from_str(&line).unwrap();
-                        let kind = command["type"].as_str().unwrap();
-                        let data = match kind {
-                            "get_state" => json!({"sessionId":"native","leafId":"leaf"}),
-                            "prompt" => json!({"accepted":true,"runId":"run"}),
+                        match command["type"].as_str().unwrap() {
+                            "get_state" => {
+                                let _ = events.send(json!({"type":"response","id":command["id"],
+                                    "success":true,"data":{"sessionId":"native","leafId":"leaf"}}));
+                            }
+                            "prompt" => prompts.send((command, events.clone())).unwrap(),
                             _ => {
                                 let _ = events.send(json!({"type":"response","id":command["id"],
-                                "success":false,"error":"unsupported fixture command"}));
-                                continue;
+                                    "success":false,"error":"unsupported fixture command"}));
                             }
-                        };
-                        let _ = events.send(json!({"type":"response","id":command["id"],
-                        "success":true,"data":data}));
-                        if kind == "prompt" {
-                            let _ = events.send(
-                                json!({"type":"agent_settled","runId":"run","outcome":"completed"}),
-                            );
                         }
                     }
                 });
                 *fixture_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
-                let session = Session::attach_for_test(host).await?;
+                let session = Session::attach(host, Some(directory)).await?;
                 let mut state = session.state().await?;
-                if let Some(object) = state.as_object_mut() {
-                    object.insert("sessionId".into(), json!(id));
-                }
+                state["sessionId"] = json!(id);
                 Ok((session, state))
             }
         },
@@ -617,37 +612,74 @@ async fn dispatcher_sends_first_prompt_title_after_the_prompt_response() {
         tx.send(request(1, "session/new", json!({"cwd":cwd})))
             .unwrap();
         let opened = frame(&mut lines).await;
-        let id = opened["result"]["sessionId"].as_str().unwrap().to_owned();
-        tx.send(request(
-            2,
-            "session/prompt",
-            json!({"sessionId":id,"prompt":[{"type":"text","text":"Fix the parser regression"}]}),
-        ))
-        .unwrap();
-        // The response precedes the title notification.
-        let response = until_id(&mut lines, 2).await;
+        let id = opened["result"]["sessionId"].as_str().unwrap();
+        let stored = root.join(id).join("name.json");
+        let send_prompt = |request_id, text| {
+            tx.send(request(
+                request_id,
+                "session/prompt",
+                json!({
+                    "sessionId":id,"prompt":[{"type":"text","text":text}]
+                }),
+            ))
+            .unwrap();
+        };
+
+        send_prompt(2, "Native will reject this");
+        let (command, native) = native_prompts.recv().await.unwrap();
+        assert!(!stored.exists());
+        send_prompt(3, "Busy before acceptance");
+        let busy = until_id(&mut lines, 3).await;
+        assert_eq!(busy["error"]["message"], "a prompt is already running");
+        assert!(!stored.exists());
+        native
+            .send(json!({"type":"response","id":command["id"],"success":false,"error":"rejected"}))
+            .unwrap();
+        assert_eq!(frame(&mut lines).await["error"]["message"], "rejected");
+        assert!(!stored.exists());
+
+        send_prompt(4, "Fix the parser regression");
+        let (command, native) = native_prompts.recv().await.unwrap();
+        assert!(!stored.exists());
+        native.send(json!({"type":"response","id":command["id"],"success":true,"data":{"accepted":true}})).unwrap();
+        native
+            .send(json!({"type":"message_update","eventType":"text_delta","delta":"Working"}))
+            .unwrap();
+        assert_eq!(
+            frame(&mut lines).await["params"]["update"]["content"]["text"],
+            "Working"
+        );
+        let stored_title =
+            || serde_json::from_slice::<Value>(&std::fs::read(&stored).unwrap()).unwrap();
+        assert_eq!(stored_title()["title"], "Fix the parser regression");
+
+        send_prompt(5, "Busy after acceptance");
+        let busy = frame(&mut lines).await;
+        assert_eq!(busy["id"], 5);
+        assert_eq!(busy["error"]["message"], "a prompt is already running");
+        native
+            .send(json!({"type":"agent_settled","outcome":"completed"}))
+            .unwrap();
+        let response = frame(&mut lines).await;
+        assert_eq!(response["id"], 4);
         assert_eq!(response["result"]["stopReason"], "end_turn");
         let title = frame(&mut lines).await;
         assert_eq!(title["method"], "session/update");
-        assert_eq!(title["params"]["sessionId"], id);
         assert_eq!(
-            title["params"]["update"]["sessionUpdate"],
-            "session_info_update"
+            title["params"],
+            json!({"sessionId":id,"update":{
+                "sessionUpdate":"session_info_update","title":"Fix the parser regression"
+            }})
         );
-        assert_eq!(
-            title["params"]["update"]["title"],
-            "Fix the parser regression"
-        );
-        // A second prompt names nothing further.
-        tx.send(request(
-            3,
-            "session/prompt",
-            json!({"sessionId":id,"prompt":[{"type":"text","text":"Second"}]}),
-        ))
-        .unwrap();
-        let response = until_id(&mut lines, 3).await;
-        assert_eq!(response["result"]["stopReason"], "end_turn");
-        // EOF cleans up; the loop exits without another notification.
+
+        send_prompt(6, "Follow-up");
+        let (command, native) = native_prompts.recv().await.unwrap();
+        native.send(json!({"type":"response","id":command["id"],"success":true,"data":{"accepted":true}})).unwrap();
+        native
+            .send(json!({"type":"agent_settled","outcome":"completed"}))
+            .unwrap();
+        assert_eq!(frame(&mut lines).await["id"], 6);
+        assert_eq!(stored_title()["title"], "Fix the parser regression");
         drop(tx);
     };
     let (exit, ()) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -657,13 +689,13 @@ async fn dispatcher_sends_first_prompt_title_after_the_prompt_response() {
     .unwrap();
     assert_eq!(exit, 0);
     assert!(sessions.lock().await.is_empty());
-    if let Some(worker) = fixture_worker
+    let worker = fixture_worker
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+        .take();
+    if let Some(worker) = worker {
         worker.abort();
+        let _ = worker.await;
     }
-    std::env::remove_var("RPI_ACP_SESSION_DIR");
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).unwrap();
 }

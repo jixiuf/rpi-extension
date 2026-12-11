@@ -91,6 +91,7 @@ struct Scan {
     canonical_root: PathBuf,
     stack: Vec<Frame>,
     pending: Option<Pending>,
+    pending_title: Option<PendingTitle>,
     entries: usize,
     reads: usize,
 }
@@ -107,6 +108,11 @@ struct Pending {
     name: String,
     header: Vec<u8>,
     modified: Option<i64>,
+}
+struct PendingTitle {
+    summary: SessionSummary,
+    selected: bool,
+    reader: Option<TitleRead>,
 }
 struct CancelOnDrop(Option<CatalogControl>);
 impl Drop for CancelOnDrop {
@@ -205,27 +211,72 @@ fn valid_path(path: &Path) -> Result<(), CatalogError> {
 pub const TITLE_SIDECAR_BYTES: u64 = 4096;
 const TITLE_SIDECAR_NAME: &str = "name.json";
 
-/// Read the session's supplemental title sidecar. Any failure — a missing
-/// file, a non-object, a non-string or over-long title — is no title. The
-/// transcript remains the source of truth; this never affects page success.
-/// The cap is enforced while reading, so a growing or oversized file is
-/// bounded regardless of its on-disk size.
+/// Read a bounded supplemental title from a regular file in the session
+/// directory. Missing, unsafe or malformed sidecars yield no title.
 pub fn read_title_sidecar(session_directory: &Path) -> Option<String> {
-    let file = File::open(session_directory.join(TITLE_SIDECAR_NAME)).ok()?;
-    let mut bytes = Vec::new();
-    file.take(TITLE_SIDECAR_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > TITLE_SIDECAR_BYTES {
-        return None;
+    let root = fs::canonicalize(session_directory.parent()?).ok()?;
+    let mut reader = TitleRead::open(&root, &root.join(session_directory.file_name()?))?;
+    while !reader.complete() {
+        if reader.read_chunk(1024).ok()? == 0 {
+            return None;
+        }
     }
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let title = value.get("title")?.as_str()?;
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return None;
+    reader.finish(&root)
+}
+
+struct TitleRead {
+    path: PathBuf,
+    file: File,
+    len: usize,
+    bytes: Vec<u8>,
+}
+
+impl TitleRead {
+    fn open(root: &Path, directory: &Path) -> Option<Self> {
+        let path = directory.join(TITLE_SIDECAR_NAME);
+        let metadata = checked_path(&path, root, false).ok()?;
+        if !(1..=TITLE_SIDECAR_BYTES).contains(&metadata.len()) {
+            return None;
+        }
+        let file = File::open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file()
+            || is_link(&metadata)
+            || !(1..=TITLE_SIDECAR_BYTES).contains(&metadata.len())
+        {
+            return None;
+        }
+        Some(Self {
+            path,
+            file,
+            len: metadata.len() as usize,
+            bytes: Vec::new(),
+        })
     }
-    Some(trimmed.to_owned())
+
+    fn complete(&self) -> bool {
+        self.bytes.len() == self.len
+    }
+
+    fn read_chunk(&mut self, budget: usize) -> std::io::Result<usize> {
+        let mut buf = [0u8; 1024];
+        let available = budget.min(self.len - self.bytes.len()).min(buf.len());
+        let n = self.file.read(&mut buf[..available])?;
+        self.bytes.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+
+    fn finish(self, root: &Path) -> Option<String> {
+        // Use the opened file's length as the read bound. If it changed, omit
+        // the title instead of parsing a potentially truncated JSON prefix.
+        if self.file.metadata().ok()?.len() != self.len as u64 {
+            return None;
+        }
+        checked_path(&self.path, root, false).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&self.bytes).ok()?;
+        let title = value.get("title")?.as_str()?.trim();
+        (!title.is_empty()).then(|| title.to_owned())
+    }
 }
 
 fn io_error(e: std::io::Error) -> CatalogError {
@@ -504,6 +555,7 @@ fn work(
                     }],
                     canonical_root: root,
                     pending: None,
+                    pending_title: None,
                     entries: 0,
                     reads: 0,
                 })
@@ -589,6 +641,44 @@ fn scan_step(
         {
             return Ok(());
         }
+        if let Some(pending) = scan.pending_title.as_mut() {
+            if let Some(reader) = pending.reader.as_mut().filter(|reader| !reader.complete()) {
+                let available = (inner.limits.step_read_bytes - reads)
+                    .min(inner.limits.total_read_bytes - scan.reads);
+                if available == 0 {
+                    return Err(CatalogError::LimitExceeded);
+                }
+                match reader.read_chunk(available) {
+                    Ok(n) if n > 0 => {
+                        reads += n;
+                        scan.reads += n;
+                        continue;
+                    }
+                    _ => pending.reader = None,
+                }
+            }
+            let PendingTitle {
+                mut summary,
+                selected,
+                reader,
+            } = scan.pending_title.take().unwrap();
+            summary.title = reader.and_then(|reader| reader.finish(&scan.canonical_root));
+            g.bytes = g
+                .bytes
+                .checked_add(
+                    summary.cwd.as_os_str().len().saturating_mul(4)
+                        + summary.id.len()
+                        + summary.title.as_ref().map_or(0, |title| title.len())
+                        + 256,
+                )
+                .ok_or(CatalogError::LimitExceeded)?;
+            if g.bytes > inner.limits.summary_bytes {
+                return Err(CatalogError::LimitExceeded);
+            }
+            g.summaries.push(summary);
+            g.selected.push(selected);
+            continue;
+        }
         if let Some(p) = scan.pending.as_mut() {
             // Limit actual reads, including read-ahead, before issuing each read.
             if scan.reads >= inner.limits.total_read_bytes {
@@ -617,48 +707,13 @@ fn scan_step(
                 if !g.ids.insert(summary.id.clone()) {
                     return Err(CatalogError::Conflict);
                 }
-                // Supplemental title, best-effort: an absent or malformed
-                // sidecar is no title and never affects the page. The read is
-                // one small stat+open of an adapter-written file, charged to
-                // the scan's read budget before it happens.
-                let sidecar = scan
-                    .canonical_root
-                    .join(&summary.id)
-                    .join(TITLE_SIDECAR_NAME);
-                let mut title = None;
-                // Charge the sidecar's size to the scan's read budget before
-                // reading it; an oversized sidecar charges the cap.
-                let sidecar_bytes = match fs::metadata(&sidecar) {
-                    Ok(metadata) => metadata.len().min(TITLE_SIDECAR_BYTES) as usize,
-                    Err(_) => 0,
-                };
-                if sidecar_bytes > 0 {
-                    scan.reads = scan
-                        .reads
-                        .checked_add(sidecar_bytes)
-                        .ok_or(CatalogError::LimitExceeded)?;
-                    if scan.reads > inner.limits.total_read_bytes
-                        || reads.saturating_add(sidecar_bytes) >= inner.limits.step_read_bytes
-                    {
-                        return Err(CatalogError::LimitExceeded);
-                    }
-                    title = read_title_sidecar(&scan.canonical_root.join(&summary.id));
-                }
-                let summary = SessionSummary { title, ..summary };
-                g.bytes = g
-                    .bytes
-                    .checked_add(
-                        summary.cwd.as_os_str().len().saturating_mul(4)
-                            + summary.id.len()
-                            + summary.title.as_ref().map_or(0, |t| t.len())
-                            + 256,
-                    )
-                    .ok_or(CatalogError::LimitExceeded)?;
-                if g.bytes > inner.limits.summary_bytes {
-                    return Err(CatalogError::LimitExceeded);
-                }
-                g.summaries.push(summary);
-                g.selected.push(selected);
+                let reader =
+                    TitleRead::open(&scan.canonical_root, &scan.canonical_root.join(&summary.id));
+                scan.pending_title = Some(PendingTitle {
+                    summary,
+                    selected,
+                    reader,
+                });
                 scan.pending = None;
             } else {
                 p.header.extend_from_slice(&buf[..n]);

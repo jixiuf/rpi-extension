@@ -211,13 +211,11 @@ Wire pages are fixed at 50; client metadata cannot increase them. Ordering is
 native header creation time descending, then canonical UUID ascending, not
 mtime.
 
-The optional `title` comes only from the session's supplemental `name.json`
-sidecar, which the first-prompt anchor writes when the session's first
-meaningful prompt names it (via `rpi_extcore::naming::fallback_title`). The
-client also receives the same title as a `session_info_update` after that
-prompt's response, so live views stay current without polling. No title is
-invented from message content beyond that first-prompt anchor, and a session
-without a sidecar simply has none.
+The optional `title` comes from the session's supplemental `name.json` sidecar.
+ACP derives it with `rpi_extcore::naming::fallback_title` when native acknowledges
+that session's first meaningful prompt. ACP sends the `session_info_update`
+after that prompt's successful response. Sessions without a sidecar have no
+listed title.
 
 **Continue while `nextCursor` is present, including empty scan pages.**
 Cursors are opaque and connection-local; retain the same cwd filter. Scan tokens

@@ -1357,19 +1357,15 @@ where
                                     Some(cancelled),
                                 )
                                 .await;
-                            // The anchor's pending title rides this prompt's
-                            // response; a failed prompt discards it so a stale
-                            // title never announces itself after a later one.
-                            let pending = task_session.take_pending_title();
                             match outcome {
-                                Ok(stop_reason) => {
+                                Ok((stop_reason, title)) => {
                                     writer
                                         .respond(&task_id, json!({"stopReason": stop_reason}))
                                         .await;
                                     // The first-prompt anchor may have named the
                                     // session; tell the client after the response,
                                     // like available_commands_update.
-                                    if let Some(title) = pending {
+                                    if let Some(title) = title {
                                         writer
                                             .notify(
                                                 "session/update",

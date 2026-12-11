@@ -58,25 +58,23 @@ fn replay_missing_result_name_does_not_guess_from_adjacent_call() {
 #[test]
 fn store_title_writes_bounded_name_json_next_to_the_transcript() {
     let root = std::env::temp_dir().join(format!("acp-title-store-{}", uuid::Uuid::new_v4()));
-    std::env::set_var("RPI_ACP_SESSION_DIR", &root);
-    let id = uuid::Uuid::new_v4().to_string();
-    std::fs::create_dir_all(root.join(&id)).unwrap();
-    store_title(&id, "  Fix the parser  ");
-    let stored = std::fs::read_to_string(root.join(&id).join("name.json")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    store_title(&root, "  Fix the parser  ");
+    let stored = std::fs::read_to_string(root.join("name.json")).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
         json!({"title": "Fix the parser"})
     );
     // A second write replaces the file atomically via the temp name.
-    store_title(&id, "Better name");
-    let stored = std::fs::read_to_string(root.join(&id).join("name.json")).unwrap();
+    store_title(&root, "Better name");
+    let stored = std::fs::read_to_string(root.join("name.json")).unwrap();
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
         json!({"title": "Better name"})
     );
-    assert!(!root.join(&id).join(".name.json.tmp").exists());
-    // Unknown ids and broken directories never panic or litter.
-    store_title("not-a-uuid", "x");
-    std::env::remove_var("RPI_ACP_SESSION_DIR");
+    assert!(!root.join(".name.json.tmp").exists());
+    // Missing directories are left alone.
+    store_title(&root.join("missing"), "x");
+    assert!(!root.join("missing").exists());
     let _ = std::fs::remove_dir_all(root);
 }

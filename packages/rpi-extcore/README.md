@@ -320,10 +320,9 @@ frozen-page tokens are retryable. Idle expiry is checked on admission after
 Stale/foreign/changed-filter tokens fail explicitly. This is observed discovery,
 not a transactional filesystem snapshot; a listed session may later fail to load.
 `modified_at_ms` is observed filesystem mtime, not authoritative last activity.
-`title` is read from the session's supplemental `name.json` sidecar (one
-bounded JSON object, written by adapters); a missing, malformed or over-long
-sidecar is no title and never fails the page. No title is invented from
-message text.
+`title` comes from a regular, bounded `name.json` sidecar written by adapters.
+Sidecar reads can span scan steps, and actual bytes read count toward both read
+budgets. Missing, malformed, oversized or unsafe sidecars yield no title.
 
 ## Live runtime configuration
 
