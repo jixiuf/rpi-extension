@@ -17,7 +17,6 @@ import {
   type ReactNode,
 } from "react";
 import {
-  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowDownToLine,
@@ -187,17 +186,19 @@ import {
 } from "./sessionPush";
 import { isHiddenCompletionNote, restoreRowsWithNotes } from "./localNotes";
 import { GoalWaitNotice } from "./GoalWaitNotice";
-import { useRunTimings, timingByRow } from "./useRunTimings";
+import {
+  useRunTimings,
+  useSessionRunTimings,
+  timingByRow,
+} from "./useRunTimings";
 import { groupTodoUpdates, isTodoTool } from "./todoGroups";
 import { RunElapsed } from "./RunElapsed";
-import { ExecutionTrace } from "./ExecutionTracePanel";
+import { SessionWork } from "./SessionWork";
 import {
   ToolProgramChildren,
   ToolProgramProvider,
 } from "./ToolProgramChildren";
 import { parentToolCallId } from "./toolProgram";
-import { useExecutionTrace } from "./useExecutionTrace";
-import { traceView } from "./executionTrace";
 import { AttachmentCard, UserMessageBody } from "./AttachmentCard";
 import {
   ToolDisclosure,
@@ -661,6 +662,7 @@ const FOOTER_METRIC_ICONS: Partial<Record<FooterMetric, LucideIcon>> = {
   cached: DatabaseZap,
   cache: Database,
   context: Gauge,
+  work: Timer,
 };
 
 function formatFooterTokens(value: number | null) {
@@ -1229,25 +1231,31 @@ export default function App() {
       if (!root) return;
       const composer = root.querySelector<HTMLElement>(".composer");
       const toolbar = root.querySelector<HTMLElement>(".toolbar");
+      const viewport = window.visualViewport;
       const composerTop = composer?.getBoundingClientRect().top;
       const toolbarBottom = toolbar?.getBoundingClientRect().bottom ?? 0;
-      const visibleTop = Math.max(
-        toolbarBottom,
-        window.visualViewport?.offsetTop ?? 0,
+      const visibleTop = Math.max(toolbarBottom, viewport?.offsetTop ?? 0);
+      const visibleBottom = viewport?.height
+        ? Math.min(window.innerHeight, viewport.offsetTop + viewport.height)
+        : window.innerHeight;
+      const paletteBottom = Math.min(
+        visibleBottom,
+        composerTop ?? visibleBottom,
       );
-      const available =
-        composerTop === undefined
-          ? 340
-          : Math.floor(composerTop - visibleTop - 8);
-      // Some mobile browsers shrink the layout viewport without updating
-      // VisualViewport.offsetTop. Bound the palette by the live visual height
-      // as well: even if that offset is stale, the menu stays short enough to
-      // leave the toolbar and the first commands visible.
-      const visualHeight = window.visualViewport?.height;
-      const visualBound = visualHeight ? Math.floor(visualHeight * 0.45) : 340;
+      const available = Math.floor(paletteBottom - visibleTop - 8);
+      // Bound the palette by real DOM geometry instead of a percentage of the
+      // visible height. On a keyboard-sized phone that percentage can still be
+      // taller than the strip above the composer, so the palette grew upward
+      // behind the toolbar and its first row was clipped.
       root.style.setProperty(
         "--slash-keyboard-max-height",
-        `${Math.max(96, Math.min(340, available, visualBound))}px`,
+        `${Math.max(96, Math.min(340, available))}px`,
+      );
+      // The palette must also scroll from its top edge: `flex-end` would keep
+      // the bottom rows in view and hide the first command behind the toolbar.
+      root.style.setProperty(
+        "--slash-keyboard-align",
+        paletteBottom < visibleBottom ? "flex-start" : "flex-end",
       );
       // Phones: size the shell from the visible area so the composer's bottom
       // edge lands on the soft keyboard instead of behind it. `100dvh` follows
@@ -1259,7 +1267,6 @@ export default function App() {
       // a panned viewport reports `offsetTop`, and browsers that already resize
       // the layout viewport report the same height for both, so each of those
       // keeps the CSS viewport height.
-      const viewport = window.visualViewport;
       if (viewport) {
         const visible = Math.round(viewport.height);
         const keyboardTookBottom =
@@ -1443,9 +1450,9 @@ export default function App() {
   const [connectionError, setConnectionError] = useState("");
   const reportedConnectionErrors = useRef(new Set<string>());
   const [sidebar, setSidebar] = useState(() => window.innerWidth >= 768);
-  // The right-hand slot owns three mutually exclusive sheets: runtime settings,
-  // the session details sheet and the standalone execution trace pane.
-  type PanelView = false | "settings" | "details" | "trace";
+  // The right-hand slot owns two mutually exclusive sheets: runtime settings
+  // and the session details sheet.
+  type PanelView = false | "settings" | "details";
   const [panel, setPanel] = useState<PanelView>(false);
   // Deep link: open the provider manager from the details sheet (hosts without
   // set_model hide the composer model menu, so this is their only entry).
@@ -1547,10 +1554,10 @@ export default function App() {
   const failedEarlierCursor = useRef<string | null>(null);
   const continueEarlier = useRef<number | null>(null);
   const viewportFill = useRef({ navigation: -1, pages: 0 });
-  const traceBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
-  const historical = useHistoricalMessages(sessionId, traceBinding);
+  const streamBinding = `${sessionId}:${connectionRevision}:${navigationRevision.current}`;
+  const historical = useHistoricalMessages(sessionId, streamBinding);
   const visibleBufferedAssistant =
-    !historical.active && bufferedAssistant?.binding === traceBinding
+    !historical.active && bufferedAssistant?.binding === streamBinding
       ? bufferedAssistant
       : null;
   const hasTranscriptRows = Boolean(
@@ -1561,6 +1568,38 @@ export default function App() {
     () => groupConsecutiveGoalWaits(transcriptRows),
     [transcriptRows],
   );
+  // The footer totals every finished native run in the session. Per-row timing
+  // queries are bounded by the visible transcript window and can exclude older
+  // rounds after pagination or a history jump.
+  const sessionWorkEnabled = footerMetrics.includes("work");
+  const sessionTimings = useSessionRunTimings(
+    sessionId,
+    `${connectionRevision}:${navigationRevision.current}`,
+    sessionWorkEnabled &&
+      !desktopAttached &&
+      !loadingSession &&
+      Boolean(capabilities),
+    settleTick,
+  );
+  const sessionWorkMs = useMemo(
+    () =>
+      sessionTimings.length
+        ? sessionTimings.reduce(
+            (total, timing) =>
+              total +
+              (Number.isFinite(timing.elapsedMs) ? timing.elapsedMs : 0),
+            0,
+          )
+        : null,
+    [sessionTimings],
+  );
+  // Fast transcript refreshes omit native history. Keep the live clock bound to
+  // the selected session and run boundary independently of the diagnostics page.
+  const runClockBinding = `${streamBinding}:${settleTick}`;
+  const [nativeRunStart, setNativeRunStart] = useState<{
+    binding: string;
+    timestamp: number;
+  }>();
   const showToolCallCount = footerMetrics.includes("tools");
   const loadedToolCallCount = useMemo(() => {
     if (!showToolCallCount || loadingSession) return null;
@@ -1692,29 +1731,36 @@ export default function App() {
             document.querySelectorAll<HTMLElement>("[data-transcript-row]"),
           ).find((element) => element.dataset.transcriptRow === result.rowId)
         : null;
-      if (target && transcriptRef.current) {
+      const transcript = transcriptRef.current;
+      if (target && transcript) {
         followingRef.current = false;
         setFollowing(false);
-        transcriptRef.current.scrollTop +=
-          target.getBoundingClientRect().top -
-          transcriptRef.current.getBoundingClientRect().top -
+        let destination = target;
+        const notice = target.querySelector<HTMLDetailsElement>(
+          "details.goal-wait-notice",
+        );
+        if (notice) {
+          notice.open = true;
+          const needle = messageSearchQuery.trim().toLocaleLowerCase();
+          destination =
+            Array.from(
+              notice.querySelectorAll<HTMLElement>(
+                ".goal-wait-details p, .goal-wait-details li",
+              ),
+            ).find((item) =>
+              item.textContent?.toLocaleLowerCase().includes(needle),
+            ) ?? target;
+        }
+        transcript.scrollTop +=
+          destination.getBoundingClientRect().top -
+          transcript.getBoundingClientRect().top -
           12;
         return;
       }
       if (result.leafId)
         historical.open({ entryId: result.entryId, leafId: result.leafId });
     },
-    [historical, messageSearchResults],
-  );
-  const {
-    state: traceState,
-    snapshot: traceSnapshot,
-    event: traceEvent,
-    clear: clearTrace,
-  } = useExecutionTrace(traceBinding);
-  const executionTrace = useMemo(
-    () => traceView(traceState, runTimings),
-    [traceState, runTimings],
+    [historical, messageSearchQuery, messageSearchResults],
   );
   const todoOwners = useRef<{
     sessionId: string;
@@ -1843,6 +1889,7 @@ export default function App() {
     context: displayContext
       ? `${formatTokens(displayContext.tokens)} / ${formatTokens(displayContext.window)}`
       : "—",
+    work: "—",
     input: formatFooterTokens(inputTokenCount(displayStats)),
     output: formatFooterTokens(outputTokenCount(displayStats)),
     total: formatFooterTokens(totalTokenCount(displayStats)),
@@ -2605,25 +2652,17 @@ export default function App() {
     "awaiting_input",
   ].includes(activeSession?.status ?? "");
   const slashCommands = useMemo<SlashCommand[]>(() => {
-    const model = models.find(
-      (entry) =>
-        entry.id === runtime?.modelId && entry.provider === runtime?.provider,
-    );
     return [
       {
         name: "/model",
         usage: "/model <provider/model or name>",
-        hint: t("slashModel", {
-          value: model?.name ?? runtime?.modelId ?? t("unknownModel"),
-        }),
+        hint: t("slashModel"),
         enabled: supported.has("set_model"),
       },
       {
         name: "/thinking",
         usage: "/thinking <level>",
-        hint: t("slashThinking", {
-          value: valueLabel(language, runtime?.thinkingLevel ?? "—"),
-        }),
+        hint: t("slashThinking"),
         enabled: supported.has("set_thinking_level"),
       },
       {
@@ -2663,7 +2702,7 @@ export default function App() {
         enabled: true,
       },
     ];
-  }, [models, runtime, supported, language, t]);
+  }, [supported, t]);
 
   const slashMatches = useMemo(() => {
     const query = draft.trim().toLowerCase();
@@ -2753,8 +2792,6 @@ export default function App() {
           event.type === "message_end")
       )
         return;
-      // Presentation only: observe the same deduplicated data, never the protocol cursor.
-      traceEvent(event, seq);
       // Dialog controls may already have been shown while transcript I/O was
       // pending. Replaying that history must not reopen a closed question or
       // reset the answer being edited.
@@ -3094,7 +3131,6 @@ export default function App() {
       patchCompacting,
       refreshRuntimeContext,
       showNextDialog,
-      traceEvent,
     ],
   );
 
@@ -3134,7 +3170,6 @@ export default function App() {
     diagnosticsAbort.current?.abort();
     rowsBySession.current.clear();
     setPreviewRows(null);
-    clearTrace();
     source.current?.close();
     setAuthenticated(false);
     setAuthRequired(true);
@@ -3161,7 +3196,7 @@ export default function App() {
     clearDrafts();
     // Signing out drops every other composer field; the ring must not survive.
     setComposerActionPending(null);
-  }, [clearDrafts, clearTrace, patchCompacting]);
+  }, [clearDrafts, patchCompacting]);
 
   const refreshSessions = useCallback(
     (
@@ -3995,7 +4030,6 @@ export default function App() {
           resyncStream();
           return;
         }
-        traceSnapshot(snapshot, "refresh");
         restoreSnapshotStatus(
           snapshot,
           dialogEventSeq.current !== dialogSeqBeforeRead,
@@ -4135,7 +4169,7 @@ export default function App() {
             return;
           }
           const view = projectBufferedAssistant(event);
-          if (view) setBufferedAssistant({ ...view, binding: traceBinding });
+          if (view) setBufferedAssistant({ ...view, binding: streamBinding });
           return;
         }
         handleEvent(event);
@@ -4287,7 +4321,6 @@ export default function App() {
         if (snapshot) {
           previewRequest.abort();
           setPreviewRows(null);
-          traceSnapshot(snapshot, "initial");
           const restored = installTranscriptWindow(snapshot, true);
           setRows((previous) => restoreRowsWithNotes(restored, previous));
           setLeafId(snapshot.leafId ?? "");
@@ -4424,7 +4457,6 @@ export default function App() {
     sessionId,
     connectionRevision,
     showNextDialog,
-    traceSnapshot,
     refreshSessions,
     sessionPush,
     sessionWebSocket,
@@ -4559,6 +4591,31 @@ export default function App() {
             );
         });
       }
+      // `openOperations` only feeds the live work clock, so the history read
+      // runs only while a run is in flight. An idle session never gains an
+      // extra diagnostics read just because the session work readout is
+      // visible, and the idle sequence stays queue, stats, auth.
+      if (sessionWorkEnabled && runActive && supported.has("get_history")) {
+        jobs.push(async () => {
+          const value = await api.history(id, {}, controller.signal);
+          if (!current()) return;
+          if (runActive) {
+            const timestamp = value.openOperations?.find((record) => {
+              const intent = record.intent as
+                | { kind?: unknown }
+                | null
+                | undefined;
+              return record.lane === "main" && intent?.kind === "run";
+            })?.timestamp;
+            if (
+              typeof timestamp === "number" &&
+              Number.isSafeInteger(timestamp) &&
+              timestamp > 0
+            )
+              setNativeRunStart({ binding: runClockBinding, timestamp });
+          }
+        });
+      }
       if (actions.has("provider_auth") && supported.has("get_auth_status")) {
         jobs.push(async () => {
           await api.authStatus(id, controller.signal);
@@ -4585,7 +4642,15 @@ export default function App() {
           diagnosticsAbort.current = null;
       }
     },
-    [supported, actions, clearAccess, refreshQueue],
+    [
+      supported,
+      actions,
+      clearAccess,
+      refreshQueue,
+      runActive,
+      runClockBinding,
+      sessionWorkEnabled,
+    ],
   );
 
   // Older servers only expose the current queue as a read. Modern streams
@@ -5407,7 +5472,6 @@ export default function App() {
           return;
         if (failedEarlierCursor.current === cursor)
           failedEarlierCursor.current = null;
-        traceSnapshot(page, "older");
         const older = rowsFromMessages(page.messages);
         const nextId = page.firstId ?? "";
         const more = Boolean(
@@ -5460,7 +5524,6 @@ export default function App() {
       mutationPending,
       supported,
       rememberTranscriptPosition,
-      traceSnapshot,
     ],
   );
 
@@ -7449,21 +7512,6 @@ export default function App() {
             >
               <ListOrdered size={17} aria-hidden="true" />
             </button>
-            {!desktopAttached && sessionId && (
-              <button
-                type="button"
-                className={`icon-button ${panel === "trace" ? "selected" : ""}`}
-                aria-label={t("executionTrace")}
-                aria-pressed={panel === "trace"}
-                title={t("executionTrace")}
-                onClick={() => {
-                  setWorkbenchOpen(false);
-                  setPanel(panel === "trace" ? false : "trace");
-                }}
-              >
-                <Activity size={17} aria-hidden="true" />
-              </button>
-            )}
             {project && actions.has("files") && (
               <button
                 className={`icon-button ${workbenchOpen && !panel ? "selected" : ""}`}
@@ -7941,7 +7989,7 @@ export default function App() {
 
                   <ProjectImageContext.Provider value={desktopAttached ? undefined : project}>
                     <ToolProgramProvider
-                      key={`${traceBinding}:${historical.active}:${historical.target?.entryId ?? ""}:${historical.page?.firstId ?? ""}`}
+                      key={`${streamBinding}:${historical.active}:${historical.target?.entryId ?? ""}:${historical.page?.firstId ?? ""}`}
                       sessionId={sessionId}
                       enabled={!desktopAttached && !loadingSession && !connectionFailed}
                     >
@@ -8200,6 +8248,21 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {attachments.length > 0 && (
+                <div
+                  className="composer-attachments"
+                  aria-label={t("attachedFiles")}
+                >
+                  {attachments.map((file) => (
+                    <AttachmentCard
+                      key={file.path}
+                      {...file}
+                      language={language}
+                      onRemove={() => removeAttachment(file.path)}
+                    />
+                  ))}
+                </div>
+              )}
               <div
                 className={`composer${dropping ? " composer-dropping" : ""}`}
                 onDragEnter={onComposerDragEnter}
@@ -8224,21 +8287,6 @@ export default function App() {
                   <div className="composer-drop-hint" aria-hidden="true">
                     <Paperclip size={14} />
                     <span>{t("dropFilesHere")}</span>
-                  </div>
-                )}
-                {attachments.length > 0 && (
-                  <div
-                    className="composer-attachments"
-                    aria-label={t("attachedFiles")}
-                  >
-                    {attachments.map((file) => (
-                      <AttachmentCard
-                        key={file.path}
-                        {...file}
-                        language={language}
-                        onRemove={() => removeAttachment(file.path)}
-                      />
-                    ))}
                   </div>
                 )}
                 <textarea
@@ -8468,6 +8516,23 @@ export default function App() {
                 >
                   <div className="slim-metrics-readouts">
                     {footerMetrics.map((metric) => {
+                      if (metric === "work") {
+                        return (
+                          <SessionWork
+                            key={`${runClockBinding}:work`}
+                            completedMs={sessionWorkMs}
+                            running={
+                              runActive && !loadingSession && !connectionFailed
+                            }
+                            startedAt={
+                              nativeRunStart?.binding === runClockBinding
+                                ? nativeRunStart.timestamp
+                                : undefined
+                            }
+                            language={language}
+                          />
+                        );
+                      }
                       const { label, shortLabel } = FOOTER_METRIC_LABELS[metric];
                       const value = footerValues[metric];
                       const name = `${t(label)}: ${value}`;
@@ -8628,14 +8693,6 @@ export default function App() {
             </SessionDetailsPanel>
           )}
 
-          {panel === "trace" && sessionId && (
-            <ExecutionTrace
-              key={traceBinding}
-              view={executionTrace}
-              language={language}
-              onClose={() => setPanel(false)}
-            />
-          )}
         </main>
       </section>
     </div>
