@@ -1888,6 +1888,11 @@ where
 async fn retire_session(session_id: &str, session: &Session) {
     session.kill().await;
     if let Some(directory) = session.unused_new_directory() {
+        // A native turn may have started outside this ACP client. After the
+        // child exits, only remove a transcript proven to be header-only.
+        if !crate::history::is_header_only(directory, session_id) {
+            return;
+        }
         if let Err(error) = std::fs::remove_dir_all(directory) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 diagln!("[rpi-acp] session {session_id}: cleanup after shutdown failed: {error}");

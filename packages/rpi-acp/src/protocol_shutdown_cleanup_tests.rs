@@ -28,11 +28,18 @@ async fn session(directory: Option<PathBuf>) -> Arc<Session> {
 }
 
 #[tokio::test]
-async fn dispatcher_retires_unused_sessions_without_removing_prompted_or_restored_history() {
+async fn dispatcher_retires_unused_sessions_without_removing_conversation_history() {
     let root = TestRoot::new();
     let mut sessions = HashMap::new();
     let mut directories = Vec::new();
-    for case in ["unused", "missing", "prompted", "restored"] {
+    for case in [
+        "unused",
+        "missing",
+        "prompted",
+        "restored",
+        "external",
+        "unreadable",
+    ] {
         let id = uuid::Uuid::new_v4().to_string();
         let directory = root.0.join(&id);
         let session = session((case != "restored").then(|| directory.clone())).await;
@@ -42,6 +49,21 @@ async fn dispatcher_retires_unused_sessions_without_removing_prompted_or_restore
         if case != "missing" {
             std::fs::create_dir(&directory).unwrap();
             std::fs::write(directory.join("marker.txt"), case).unwrap();
+            if case != "unreadable" {
+                let project = directory.join("project");
+                std::fs::create_dir(&project).unwrap();
+                let header =
+                    json!({"kind":"header", "version":4, "id":id, "createdAt":0, "cwd":project});
+                let mut contents = format!("{header}\n");
+                if case == "external" {
+                    contents.push_str("{\"kind\":\"record\",\"type\":\"operation_started\"}\n");
+                }
+                std::fs::write(
+                    project.join(format!("1970-01-01T00-00-00-000Z_{id}.jsonl")),
+                    contents,
+                )
+                .unwrap();
+            }
         }
         sessions.insert(id, session);
         directories.push((case, directory));
@@ -65,7 +87,7 @@ async fn dispatcher_retires_unused_sessions_without_removing_prompted_or_restore
     .unwrap();
     assert_eq!(exit, 0);
     for (case, directory) in directories {
-        if matches!(case, "prompted" | "restored") {
+        if matches!(case, "prompted" | "restored" | "external" | "unreadable") {
             assert_eq!(
                 std::fs::read_to_string(directory.join("marker.txt")).unwrap(),
                 case
