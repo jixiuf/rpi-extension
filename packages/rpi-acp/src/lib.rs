@@ -298,6 +298,7 @@ fn start_owner(token: usize) -> i32 {
             .unwrap_or_else(|_| "?".into()),
     );
     ensure_zed_registration();
+    let stop = owner.stop.clone();
     let server = thread::Builder::new().spawn(move || {
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -312,36 +313,10 @@ fn start_owner(token: usize) -> i32 {
             }
         };
 
-        // SIGTERM is a graceful stop, not a kill: the host process may be
-        // terminated by a client's shutdown timeout (Emacs sends SIGTERM
-        // immediately after the EOF). The signal closes the stop watch, which
-        // retires the dispatcher and cleans up the sessions this connection
-        // created without a prompt, instead of dying with in-flight requests.
-        #[cfg(unix)]
-        let code = {
-            let mut term =
-                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                    Ok(term) => term,
-                    Err(error) => {
-                        diagln!("[rpi-acp] cannot listen for SIGTERM: {error}");
-                        let code = runtime
-                            .block_on(protocol::run_with_bypass(receiver, input, pending, bypass));
-                        host.finish(code);
-                        return;
-                    }
-                };
-            runtime.block_on(async move {
-                tokio::select! {
-                    code = protocol::run_with_bypass(receiver, input, pending, bypass) => code,
-                    _ = term.recv() => {
-                        diagln!("[rpi-acp] SIGTERM: stopping");
-                        0
-                    }
-                }
-            })
-        };
-        #[cfg(not(unix))]
-        let code = runtime.block_on(protocol::run_with_bypass(receiver, input, pending, bypass));
+        let code = runtime.block_on(protocol::run_until_termination(
+            &stop,
+            protocol::run_with_bypass(receiver, input, pending, bypass),
+        ));
         host.finish(code);
     });
     match server {

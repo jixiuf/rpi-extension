@@ -159,52 +159,6 @@ fn install_zed(rest: &[String]) -> i32 {
     }
 }
 
-/// Drive the server with SIGTERM as a graceful stop: the signal closes the
-/// stop watch so the dispatcher retires its sessions (unused `session/new`
-/// sessions are cleaned up, prompted ones keep their transcripts) instead of
-/// dying with the requests that are still in flight. The process exits when
-/// `run` finishes, or after the grace window when it is stuck.
-#[cfg(unix)]
-async fn run_with_termination(
-    stop_tx: tokio::sync::watch::Sender<bool>,
-    stop_rx: tokio::sync::watch::Receiver<bool>,
-    input: rpi_acp::protocol::StdinLines,
-    pending: Option<String>,
-) -> i32 {
-    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(term) => term,
-        Err(error) => {
-            diagln!("[rpi-acp] cannot listen for SIGTERM: {error}");
-            return rpi_acp::protocol::run(stop_rx, input, pending).await;
-        }
-    };
-    let server = tokio::spawn(rpi_acp::protocol::run(stop_rx, input, pending));
-    let mut server = std::pin::pin!(server);
-    tokio::select! {
-        code = server.as_mut() => code.unwrap_or(2),
-        _ = term.recv() => {
-            diagln!("[rpi-acp] SIGTERM: stopping");
-            let _ = stop_tx.send(true);
-            // Wait for the dispatcher to retire its sessions; the cleanup of
-            // the unused `session/new` sessions runs in this window.
-            match tokio::time::timeout(std::time::Duration::from_secs(5), server.as_mut()).await {
-                Ok(joined) => joined.unwrap_or(2),
-                Err(_) => 2,
-            }
-        }
-    }
-}
-
-#[cfg(not(unix))]
-async fn run_with_termination(
-    _stop_tx: tokio::sync::watch::Sender<bool>,
-    stop_rx: tokio::sync::watch::Receiver<bool>,
-    input: rpi_acp::protocol::StdinLines,
-    pending: Option<String>,
-) -> i32 {
-    rpi_acp::protocol::run(stop_rx, input, pending).await
-}
-
 fn fail(message: &str) -> i32 {
     diagln!("error: {message}");
     1
@@ -237,13 +191,6 @@ fn serve() {
         }
     };
 
-    // `run` returns when the client closes stdin; exit the process with its
-    // code. The standalone bridge has no host to signal shutdown, so it also
-    // treats SIGTERM as a stop: the signal closes the stop watch so the server
-    // can retire its sessions gracefully (unused `session/new` sessions are
-    // cleaned up, prompted ones keep their transcripts) instead of dying with
-    // the requests that are still in flight.
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let code = runtime.block_on(run_with_termination(stop_tx, stop_rx, input, pending));
+    let code = runtime.block_on(rpi_acp::protocol::serve_stdio(input, pending));
     std::process::exit(code);
 }

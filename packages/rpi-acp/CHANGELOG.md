@@ -9,12 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- SIGTERM is now a graceful stop instead of an immediate death. The bridge
-  (both the standalone `rpi-acp-bridge` and the `--acp` extension mode) listens
-  for SIGTERM, closes the stop watch, and lets the dispatcher retire its
-  sessions before the process exits, instead of dying with the requests that
-  are still queued in its stdin.
-- When the connection ends, sessions this connection created via
+- On Unix, SIGTERM asks the ACP dispatcher to stop in both standalone and
+  `--acp` extension modes. Both entrypoints give the dispatcher up to five
+  seconds to retire its sessions before reporting a shutdown timeout.
+- When the connection ends, still-open sessions this connection created via
   `session/new` that the client never prompted are removed (the same persisted
   state `session/delete` removes), so a client that opens a chat and quits
   cannot leave empty sessions behind in `session/list` or on disk. Sessions

@@ -1,231 +1,106 @@
-// Included at the end of `protocol_configuration_dispatch_tests` (included as
-// a module): it reuses `transport`, `poll` and the NativeFixture helpers there.
-
 use super::protocol_configuration_dispatch_tests::{poll, transport};
 use super::*;
 use rpi_extcore::host::HostSession;
-use std::future::Future;
 use std::time::Duration;
 
-/// One native peer with the lifecycle surface `session/new` needs, keyed by a
-/// fixed UUID so `history::session_directory` resolves under the test root.
-struct ShutdownFixture {
-    session: Arc<Session>,
-    worker: tokio::task::JoinHandle<()>,
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("acp-shutdown-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
 }
 
-impl ShutdownFixture {
-    async fn new() -> Self {
-        let (writer, peer) = tokio::io::duplex(65536);
-        let (host, _events) = HostSession::test_connection_with_ready(
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn session(directory: Option<PathBuf>) -> Arc<Session> {
+    let (host, _) = HostSession::test_connection(tokio::io::sink(), 64);
+    match directory {
+        Some(directory) => Session::attach_new_for_test(host, directory).await.unwrap(),
+        None => Session::attach_for_test(host).await.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn dispatcher_retires_unused_sessions_without_removing_prompted_or_restored_history() {
+    let root = TestRoot::new();
+    let mut sessions = HashMap::new();
+    let mut directories = Vec::new();
+    for case in ["unused", "missing", "prompted", "restored"] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let directory = root.0.join(&id);
+        let session = session((case != "restored").then(|| directory.clone())).await;
+        if case == "prompted" {
+            session.preserve_transcript();
+        }
+        if case != "missing" {
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(directory.join("marker.txt"), case).unwrap();
+        }
+        sessions.insert(id, session);
+        directories.push((case, directory));
+    }
+
+    let (_client, writer, mut requests) = transport();
+    let (stop_tx, stop) = watch::channel(false);
+    stop_tx.send_replace(true);
+    let exit = tokio::time::timeout(
+        Duration::from_secs(8),
+        run_connection_with_sessions(
+            stop,
+            || poll(&mut requests),
+            None,
             writer,
-            64,
-            json!({"type":"ready","protocol":"rpi","supportedCommands":[
-                "get_state", "get_available_models", "get_available_thinking_levels"
-            ]}),
-        );
-        let worker = tokio::spawn(async move {
-            let mut lines = BufReader::new(peer).lines();
-            while lines.next_line().await.unwrap().is_some() {}
-        });
-        Self {
-            session: Session::attach_for_test(host).await.unwrap(),
-            worker,
+            Err("unused session list root".into()),
+            Arc::new(Mutex::new(sessions)),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exit, 0);
+    for (case, directory) in directories {
+        if matches!(case, "prompted" | "restored") {
+            assert_eq!(
+                std::fs::read_to_string(directory.join("marker.txt")).unwrap(),
+                case
+            );
+        } else {
+            assert!(!directory.exists(), "{case} session left on disk");
         }
     }
 }
 
-impl Drop for ShutdownFixture {
-    fn drop(&mut self) {
-        self.worker.abort();
-    }
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn termination_waits_for_dispatcher_and_preserves_exit_code() {
+    let (sender, mut receiver) = watch::channel(false);
+    let (waiting, ready) = oneshot::channel();
+    let server = async move {
+        waiting.send(()).unwrap();
+        receiver.wait_for(|stopping| *stopping).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        7
+    };
+    let terminate = async { ready.await.unwrap() };
+    assert_eq!(drain_on_termination(&sender, server, terminate).await, 7);
 }
 
-fn unique_session_root() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "rpi-acp-shutdown-test-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// Set `RPI_ACP_SESSION_DIR` for this test; tests run on one thread per
-/// tokio worker but the env is process-global, so a mutex serializes the
-/// tests that touch it.
-static SESSION_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-async fn with_session_root<T>(root: &std::path::Path, body: impl Future<Output = T>) -> T {
-    let _guard = SESSION_DIR_LOCK.lock().await;
-    std::env::set_var("RPI_ACP_SESSION_DIR", root);
-    let result = body.await;
-    std::env::remove_var("RPI_ACP_SESSION_DIR");
-    result
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dispatcher_stops_unused_new_sessions_and_removes_their_files() {
-    let root = unique_session_root();
-    with_session_root(&root, async {
-        let fixture = ShutdownFixture::new().await;
-        let id = uuid::Uuid::new_v4().to_string();
-        let sessions = Arc::new(Mutex::new(HashMap::from([(
-            id.clone(),
-            fixture.session.clone(),
-        )])));
-        let (_client, writer, mut requests) = transport();
-        let (stop_tx, stop) = watch::channel(false);
-        let server = run_connection_with_sessions(
-            stop,
-            || poll(&mut requests),
-            None,
-            writer,
-            Err("unused session list root".into()),
-            sessions,
-        );
-        let directory = root.join(&id);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("marker.txt"), b"transcript").unwrap();
-        let scenario = async {
-            // A created-but-never-prompted session: the client just goes away.
-            stop_tx.send_replace(true);
-        };
-        let (exit, ()) = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(server, scenario)
-        })
-        .await
-        .unwrap();
-        assert_eq!(exit, 0);
-        // The unused session's persisted state is gone with the connection.
-        assert!(
-            !directory.exists(),
-            "unused new session must be cleaned up after shutdown"
-        );
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dispatcher_keeps_prompted_sessions_after_shutdown() {
-    let root = unique_session_root();
-    with_session_root(&root, async {
-        let fixture = ShutdownFixture::new().await;
-        let id = uuid::Uuid::new_v4().to_string();
-        fixture.session.mark_prompted();
-        let sessions = Arc::new(Mutex::new(HashMap::from([(
-            id.clone(),
-            fixture.session.clone(),
-        )])));
-        let (_client, writer, mut requests) = transport();
-        let (stop_tx, stop) = watch::channel(false);
-        let server = run_connection_with_sessions(
-            stop,
-            || poll(&mut requests),
-            None,
-            writer,
-            Err("unused session list root".into()),
-            sessions,
-        );
-        let directory = root.join(&id);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("marker.txt"), b"transcript").unwrap();
-        let scenario = async {
-            stop_tx.send_replace(true);
-        };
-        let (exit, ()) = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(server, scenario)
-        })
-        .await
-        .unwrap();
-        assert_eq!(exit, 0);
-        assert!(
-            directory.exists(),
-            "a prompted session keeps its transcript"
-        );
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dispatcher_keeps_restored_sessions_after_shutdown() {
-    let root = unique_session_root();
-    with_session_root(&root, async {
-        let fixture = ShutdownFixture::new().await;
-        let id = uuid::Uuid::new_v4().to_string();
-        // `session/load`/`session/resume` mark the session before the client
-        // ever prompts: saved history from an earlier process survives.
-        fixture.session.mark_restored();
-        let sessions = Arc::new(Mutex::new(HashMap::from([(
-            id.clone(),
-            fixture.session.clone(),
-        )])));
-        let (_client, writer, mut requests) = transport();
-        let (stop_tx, stop) = watch::channel(false);
-        let server = run_connection_with_sessions(
-            stop,
-            || poll(&mut requests),
-            None,
-            writer,
-            Err("unused session list root".into()),
-            sessions,
-        );
-        let directory = root.join(&id);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("marker.txt"), b"transcript").unwrap();
-        let scenario = async {
-            stop_tx.send_replace(true);
-        };
-        let (exit, ()) = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(server, scenario)
-        })
-        .await
-        .unwrap();
-        assert_eq!(exit, 0);
-        assert!(
-            directory.exists(),
-            "a restored session keeps its saved history"
-        );
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_cleanup_removes_each_unused_session_once_and_survives_missing_dirs() {
-    let root = unique_session_root();
-    with_session_root(&root, async {
-        let first = ShutdownFixture::new().await;
-        let second = ShutdownFixture::new().await;
-        let id_a = uuid::Uuid::new_v4().to_string();
-        let id_b = uuid::Uuid::new_v4().to_string();
-        // b is prompted; only a's directory is removed.
-        second.session.mark_prompted();
-        let sessions = Arc::new(Mutex::new(HashMap::from([
-            (id_a.clone(), first.session.clone()),
-            (id_b.clone(), second.session.clone()),
-        ])));
-        let (_client, writer, mut requests) = transport();
-        let (stop_tx, stop) = watch::channel(false);
-        let server = run_connection_with_sessions(
-            stop,
-            || poll(&mut requests),
-            None,
-            writer,
-            Err("unused session list root".into()),
-            sessions,
-        );
-        let directory_a = root.join(&id_a);
-        std::fs::create_dir_all(&directory_a).unwrap();
-        let scenario = async {
-            stop_tx.send_replace(true);
-        };
-        let (exit, ()) = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(server, scenario)
-        })
-        .await
-        .unwrap();
-        assert_eq!(exit, 0);
-        assert!(!directory_a.exists());
-    })
-    .await;
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn termination_bounds_dispatcher_drain() {
+    let (sender, mut receiver) = watch::channel(false);
+    let server = async move {
+        receiver.wait_for(|stopping| *stopping).await.unwrap();
+        std::future::pending::<i32>().await
+    };
+    let started = tokio::time::Instant::now();
+    assert_eq!(drain_on_termination(&sender, server, async {}).await, 2);
+    assert!(*sender.borrow());
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
 }

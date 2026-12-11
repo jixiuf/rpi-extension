@@ -812,6 +812,58 @@ async fn stop_all_prompt_tasks(prompt_tasks: &mut HashMap<String, PromptTask>) {
     }
 }
 
+/// Serve the standalone bridge until stdin closes or a Unix SIGTERM arrives.
+pub async fn serve_stdio(input: StdinLines, pending: Option<String>) -> i32 {
+    let (stop, receiver) = watch::channel(false);
+    run_until_termination(&stop, run(receiver, input, pending)).await
+}
+
+pub(crate) async fn run_until_termination(
+    #[cfg_attr(not(unix), allow(unused_variables))] stop: &watch::Sender<bool>,
+    server: impl std::future::Future<Output = i32>,
+) -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                return drain_on_termination(stop, server, async {
+                    term.recv().await;
+                })
+                .await;
+            }
+            Err(error) => diagln!("[rpi-acp] cannot listen for SIGTERM: {error}"),
+        }
+    }
+    server.await
+}
+
+#[cfg(unix)]
+async fn drain_on_termination(
+    stop: &watch::Sender<bool>,
+    server: impl std::future::Future<Output = i32>,
+    terminate: impl std::future::Future<Output = ()>,
+) -> i32 {
+    let mut server = std::pin::pin!(server);
+    tokio::select! {
+        biased;
+        code = server.as_mut() => code,
+        _ = terminate => {
+            diagln!("[rpi-acp] SIGTERM: stopping");
+            stop.send_replace(true);
+            // Keep polling the same dispatcher, including cleanup that may
+            // already be underway following EOF or SessionShutdown.
+            match tokio::time::timeout(std::time::Duration::from_secs(5), server).await {
+                Ok(code) => code,
+                Err(_) => {
+                    diagln!("[rpi-acp] SIGTERM: shutdown deadline exceeded");
+                    2
+                }
+            }
+        }
+    }
+}
+
 /// Run the ACP server until the client closes stdin, then return an exit code.
 ///
 /// The owner reports the returned code to the host's stdio lifecycle. The
@@ -1249,7 +1301,7 @@ where
                 match open(session_id.clone(), cwd, None, servers).await {
                     Ok((session, state)) => {
                         if let Err(error) = session.configure_file_io(&writer, &session_id).await {
-                            session.kill().await;
+                            retire_session(&session_id, &session).await;
                             writer.session_error(&id, "session/new", &error).await;
                             continue;
                         }
@@ -1257,7 +1309,7 @@ where
                         let runtime = match session.configuration().await {
                             Ok(runtime) => runtime,
                             Err(error) => {
-                                session.kill().await;
+                                retire_session(&session_id, &session).await;
                                 writer.session_error(&id, "session/new", &error).await;
                                 continue;
                             }
@@ -1345,7 +1397,7 @@ where
                 let session = sessions.lock().await.get(&session_id).cloned();
                 match session {
                     Some(session) => {
-                        session.mark_prompted();
+                        session.preserve_transcript();
                         let task_writer = Arc::clone(&writer);
                         let writer = Arc::clone(&writer);
                         let task_session = session.clone();
@@ -1439,9 +1491,6 @@ where
                 };
                 match opened {
                     Ok((session, state, saved)) => {
-                        // Restored history belongs to the user even when this
-                        // connection never prompts it.
-                        session.mark_restored();
                         if let Err(error) = session.configure_file_io(&writer, session_id).await {
                             if !sessions.lock().await.contains_key(session_id) {
                                 session.kill().await;
@@ -1507,6 +1556,7 @@ where
                                     ),
                                 }
                                 let compact_available = session.compact_available();
+                                session.preserve_transcript();
                                 sessions
                                     .lock()
                                     .await
@@ -1678,10 +1728,8 @@ where
                 // frame cannot drain, stop() marks the WHOLE connection terminal.
                 if let Some(watcher) = configuration_watchers.remove(&session_id) {
                     watcher.stop(&writer).await;
-                    if writer.closed.load(Ordering::Acquire) {
-                        break 'input;
-                    }
                 }
+                // Complete an admitted delete even if shutdown closed its writer.
                 if method == "session/close" {
                     // Close deliberately preserves the native transcript so a
                     // later load/resume can reopen it. Repeating close is safe.
@@ -1813,42 +1861,12 @@ where
     // native child. Bound the concurrent stops and join them before returning.
     const NATIVE_SHUTDOWN_WORKERS: usize = 8;
     let sessions = std::mem::take(&mut *sessions.lock().await);
-    // A session this connection created via `session/new` and the client never
-    // prompted has no transcript worth keeping: it only exists because the
-    // client opened a chat. Remove its persisted state, mirroring
-    // `session/delete`, so an idle client or a SIGTERM shutdown cannot leave
-    // empty sessions in `session/list` or on disk. Restored and prompted
-    // sessions are kept (Session::is_unused_new).
-    let unused: Vec<_> = sessions
-        .iter()
-        .filter(|(_, session)| session.is_unused_new())
-        .map(|(id, _)| id.clone())
-        .collect();
     let mut shutdowns = tokio::task::JoinSet::new();
     for (session_id, session) in sessions {
-        let unused = unused.contains(&session_id);
         if shutdowns.len() == NATIVE_SHUTDOWN_WORKERS {
             let _ = shutdowns.join_next().await;
         }
-        shutdowns.spawn(async move {
-            session.kill().await;
-            if unused {
-                match crate::history::session_directory(&session_id) {
-                    Ok(directory) => {
-                        if let Err(error) = std::fs::remove_dir_all(&directory) {
-                            if error.kind() != std::io::ErrorKind::NotFound {
-                                diagln!(
-                                    "[rpi-acp] session {session_id}: cleanup after shutdown failed: {error}"
-                                );
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        diagln!("[rpi-acp] session {session_id}: cleanup path error: {error}");
-                    }
-                }
-            }
-        });
+        shutdowns.spawn(async move { retire_session(&session_id, &session).await });
     }
     while shutdowns.join_next().await.is_some() {}
     // The owned ingress sends its actual outcome, independently of queue
@@ -1865,6 +1883,17 @@ where
     // is what a client's "transport closed" actually corresponds to.
     diagln!("[rpi-acp] server stopping ({reason}, exit {exit_code})");
     exit_code
+}
+
+async fn retire_session(session_id: &str, session: &Session) {
+    session.kill().await;
+    if let Some(directory) = session.unused_new_directory() {
+        if let Err(error) = std::fs::remove_dir_all(directory) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                diagln!("[rpi-acp] session {session_id}: cleanup after shutdown failed: {error}");
+            }
+        }
+    }
 }
 
 fn capitalize(value: &str) -> String {
@@ -2121,7 +2150,7 @@ async fn open_session_with_bypass(
     match prepare_session_tools(&session, id, cwd, Some(servers)).await {
         Ok(state) => Ok((session, state)),
         Err(error) => {
-            session.kill().await;
+            retire_session(id, &session).await;
             Err(error)
         }
     }
