@@ -12,7 +12,8 @@ async fn compact_reuses_dialog_and_tool_updates_then_settles() {
         file_io: tokio::sync::OnceCell::new(),
         configuration: tokio::sync::OnceCell::new(),
         title_recorded: std::sync::atomic::AtomicBool::new(false),
-        title_directory: None,
+        session_directory: None,
+        preserve_transcript: std::sync::atomic::AtomicBool::new(true),
         events: Some(events),
     });
     let (output, peer) = tokio::io::duplex(8192);
@@ -75,7 +76,8 @@ async fn compact_stream_lag_and_host_closure_are_errors() {
             file_io: tokio::sync::OnceCell::new(),
             configuration: tokio::sync::OnceCell::new(),
             title_recorded: std::sync::atomic::AtomicBool::new(false),
-            title_directory: None,
+            session_directory: None,
+            preserve_transcript: std::sync::atomic::AtomicBool::new(true),
             events: Some(events),
         });
         let task = tokio::spawn({
@@ -114,13 +116,11 @@ async fn compact_stream_lag_and_host_closure_are_errors() {
             "session ended"
         }));
         if lag {
-            assert!(
-                session
-                    .state()
-                    .await
-                    .unwrap_err()
-                    .contains("backend stopped")
-            );
+            assert!(session
+                .state()
+                .await
+                .unwrap_err()
+                .contains("backend stopped"));
         }
     }
 }

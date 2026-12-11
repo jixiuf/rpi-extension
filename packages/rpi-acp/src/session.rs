@@ -90,7 +90,8 @@ pub struct Session {
         tokio::sync::OnceCell<Option<Arc<rpi_extcore::configuration::ConfigurationRuntime>>>,
     /// Set once the first-prompt title anchor has fired for this ACP session.
     title_recorded: AtomicBool,
-    title_directory: Option<PathBuf>,
+    session_directory: Option<PathBuf>,
+    preserve_transcript: AtomicBool,
     #[cfg(test)]
     events: Option<rpi_extcore::host::TestEvents>,
 }
@@ -127,12 +128,13 @@ impl Session {
             resources: None,
         })
         .await?;
-        Self::attach(rpc, Some(directory)).await
+        Self::attach(rpc, Some(directory), saved.is_some()).await
     }
 
     pub(crate) async fn attach(
         rpc: Arc<HostSession>,
-        title_directory: Option<PathBuf>,
+        session_directory: Option<PathBuf>,
+        preserve_transcript: bool,
     ) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             rpc,
@@ -140,15 +142,35 @@ impl Session {
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
             title_recorded: AtomicBool::new(false),
-            title_directory,
+            session_directory,
+            preserve_transcript: AtomicBool::new(preserve_transcript),
             #[cfg(test)]
             events: None,
         }))
     }
 
+    pub(crate) fn preserve_transcript(&self) {
+        self.preserve_transcript.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn unused_new_directory(&self) -> Option<&Path> {
+        if self.preserve_transcript.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.session_directory.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn attach_new_for_test(
+        rpc: Arc<HostSession>,
+        directory: PathBuf,
+    ) -> Result<Arc<Self>, String> {
+        Self::attach(rpc, Some(directory), false).await
+    }
+
     #[cfg(test)]
     pub(crate) async fn attach_for_test(rpc: Arc<HostSession>) -> Result<Arc<Self>, String> {
-        Self::attach(rpc, None).await
+        Self::attach(rpc, None, true).await
     }
 
     pub(crate) async fn tool_program_children(
@@ -287,7 +309,7 @@ impl Session {
     /// Called under the native run lease when a prompt is acknowledged. A blank
     /// prompt leaves the anchor available, and a stored title survives reloads.
     fn record_first_prompt_title(&self, blocks: &[ContentBlock]) -> Option<String> {
-        let directory = self.title_directory.as_deref()?;
+        let directory = self.session_directory.as_deref()?;
         if self.title_recorded.load(Ordering::Relaxed) {
             return None;
         }
@@ -1256,7 +1278,8 @@ mod tests {
             context_presentation: tokio::sync::Mutex::default(),
             configuration: tokio::sync::OnceCell::new(),
             title_recorded: std::sync::atomic::AtomicBool::new(false),
-            title_directory: None,
+            session_directory: None,
+            preserve_transcript: std::sync::atomic::AtomicBool::new(true),
             events: Some(events),
         });
         (session, commands)
@@ -1703,7 +1726,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("acp-title-anchor-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let (mut session, _commands) = test_session();
-        Arc::get_mut(&mut session).unwrap().title_directory = Some(root.clone());
+        Arc::get_mut(&mut session).unwrap().session_directory = Some(root.clone());
         let prompt = |text: &str| vec![ContentBlock::Text { text: text.into() }];
 
         assert_eq!(session.record_first_prompt_title(&prompt("   ")), None);
@@ -1720,7 +1743,7 @@ mod tests {
         );
 
         let (mut reloaded, _commands) = test_session();
-        Arc::get_mut(&mut reloaded).unwrap().title_directory = Some(root.clone());
+        Arc::get_mut(&mut reloaded).unwrap().session_directory = Some(root.clone());
         assert_eq!(
             reloaded.record_first_prompt_title(&prompt("After reload")),
             None

@@ -52,19 +52,17 @@ async fn unsupported_compact_errors_but_compactness_remains_a_prompt() {
     let (session, commands) = test_session();
     let writer = Arc::new(Writer::with_output(tokio::io::sink()));
     assert!(!session.compact_available());
-    assert!(
-        session
-            .prompt(
-                &writer,
-                "s",
-                &[ContentBlock::Text {
-                    text: "/compact".into()
-                }]
-            )
-            .await
-            .unwrap_err()
-            .contains("does not support compact")
-    );
+    assert!(session
+        .prompt(
+            &writer,
+            "s",
+            &[ContentBlock::Text {
+                text: "/compact".into()
+            }]
+        )
+        .await
+        .unwrap_err()
+        .contains("does not support compact"));
     let task = tokio::spawn({
         let session = session.clone();
         async move {
@@ -101,7 +99,8 @@ async fn compact_shares_prompt_stream_and_holds_lease_through_cancel() {
         file_io: tokio::sync::OnceCell::new(),
         configuration: tokio::sync::OnceCell::new(),
         title_recorded: std::sync::atomic::AtomicBool::new(false),
-        title_directory: None,
+        session_directory: None,
+        preserve_transcript: std::sync::atomic::AtomicBool::new(true),
         events: Some(events),
     });
     assert!(session.compact_available());
@@ -136,13 +135,11 @@ async fn compact_shares_prompt_stream_and_holds_lease_through_cancel() {
     assert_eq!(read_json(&mut commands).await["type"], "abort");
     tokio::task::yield_now().await;
     assert!(!task.is_finished());
-    assert!(
-        session
-            .prompt(&writer, "s", &[])
-            .await
-            .unwrap_err()
-            .contains("already running")
-    );
+    assert!(session
+        .prompt(&writer, "s", &[])
+        .await
+        .unwrap_err()
+        .contains("already running"));
     events
         .send(json!({"type":"agent_settled","outcome":"aborted","summary":"Compaction aborted."}))
         .unwrap();

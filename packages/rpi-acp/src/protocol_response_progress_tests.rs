@@ -600,7 +600,7 @@ async fn dispatcher_routes_title_to_the_native_accepted_prompt() {
                     }
                 });
                 *fixture_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
-                let session = Session::attach(host, Some(directory)).await?;
+                let session = Session::attach_new_for_test(host, directory).await?;
                 let mut state = session.state().await?;
                 state["sessionId"] = json!(id);
                 Ok((session, state))
